@@ -58,6 +58,64 @@ DEFAULT_SYSTEM_PROMPT = (
     "Do not add explanations unless explicitly asked."
 )
 
+_THINK_OPEN = "<think>"
+
+
+def build_messages(prompt: str, system_prompt: Optional[str] = DEFAULT_SYSTEM_PROMPT):
+    """Chat messages for one prompt; a falsy ``system_prompt`` omits the system turn.
+
+    DeepSeek advises against any system prompt for the R1 distills, and ours
+    ("Do not add explanations") actively discourages the reasoning that the
+    step-entropy experiment measures - so that experiment runs without one.
+    """
+    msgs = []
+    if system_prompt:
+        msgs.append({"role": "system", "content": system_prompt})
+    msgs.append({"role": "user", "content": prompt})
+    return msgs
+
+
+def position_entropies(lp_dict, sampled_id):
+    """Both per-position uncertainty scores from one vLLM logprob dict.
+
+    Returns ``(dist_bits, sampled_neg_plogp)``:
+
+    * ``dist_bits`` - entropy of the returned top-k (plus the sampled token
+      if vLLM added it), renormalised, in bits. Approximates the paper's
+      Eq. (sum over the vocabulary); a lower bound.
+    * ``sampled_neg_plogp`` - ``-p ln p`` of the sampled token alone, in nats.
+      This is what the official implementation computes
+      (``compute_neg_plogp`` on the chosen token's logprob), not the paper's
+      formula. ``None`` if the sampled token is missing from the dict.
+    """
+    import math as _math
+    from ..entropy import token_entropy
+
+    vals = [getattr(v, "logprob", v) for v in lp_dict.values()]
+    dist = token_entropy(vals)
+    samp = None
+    if sampled_id is not None and sampled_id in lp_dict:
+        lp = getattr(lp_dict[sampled_id], "logprob", lp_dict[sampled_id])
+        samp = -_math.exp(lp) * lp
+    return dist, samp
+
+
+def join_prefill(rendered: str, prefill: str) -> str:
+    """Append an assistant prefill to a rendered generation prompt.
+
+    Some chat templates (the DeepSeek-R1 distills) already end the generation
+    prompt with ``<think>\\n``. A prefill that opens its own ``<think>`` would
+    then produce ``<think>\\n<think>`` - a shape the model never saw in
+    training. In that case the prefill's opening tag is dropped so exactly one
+    think block is open. Anything else is concatenated unchanged.
+    """
+    if (prefill and rendered.rstrip().endswith(_THINK_OPEN)
+            and prefill.lstrip().startswith(_THINK_OPEN)):
+        body = prefill.lstrip()[len(_THINK_OPEN):].lstrip("\n")
+        sep = "" if rendered.endswith("\n") else "\n"
+        return rendered + sep + body
+    return rendered + prefill
+
 
 class LlamaCppLM(AbstractLanguageModel):
     """Run a quantised GGUF model on CPU via ``llama-cpp-python``.
@@ -325,9 +383,13 @@ class VLLMLM(AbstractLanguageModel):
         dtype: str = "auto",
         enable_prefix_caching: bool = True,
         max_num_seqs: int = 256,
+        system_prompt: Optional[str] = DEFAULT_SYSTEM_PROMPT,
+        top_p: float = 1.0,
         **kwargs,
     ) -> None:
         super().__init__(model_name=model_name or model_id, **kwargs)
+        self.system_prompt = system_prompt
+        self.top_p = top_p
 
         try:
             from vllm import LLM, SamplingParams
@@ -376,16 +438,15 @@ class VLLMLM(AbstractLanguageModel):
         the text is something to read, in the second it is something to
         continue. Only the second matches how the model was trained, and the
         step-entropy protocol depends on it.
+
+        See :func:`join_prefill` for templates that pre-open ``<think>``.
         """
-        messages = [
-            {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ]
+        messages = build_messages(prompt, self.system_prompt)
         if getattr(self._tokenizer, "chat_template", None):
             rendered = self._tokenizer.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=True
             )
-            return rendered + prefill
+            return join_prefill(rendered, prefill)
         return prompt + prefill
 
     def _generate(
@@ -440,13 +501,10 @@ class VLLMLM(AbstractLanguageModel):
         Requesting logprobs costs host memory proportional to
         k * tokens * sequences, so keep k modest on long chains.
         """
-        import math as _math
-        from .base import UsageStats  # noqa: F401  (kept for symmetry)
-        from ..entropy import token_entropy
-
         params = self._SamplingParams(
             n=1,
             temperature=self.temperature,
+            top_p=self.top_p,
             max_tokens=max_tokens or self.max_tokens,
             stop=list(stop) if stop else None,
             logprobs=logprobs,
@@ -461,15 +519,14 @@ class VLLMLM(AbstractLanguageModel):
         results = []
         for out in outputs:
             c = out.outputs[0]
-            ents, texts = [], []
+            ents, samp, texts = [], [], []
             for pos, lp_dict in enumerate(c.logprobs or []):
                 # vLLM gives {token_id: Logprob}. Logprob objects carry
                 # .logprob and sometimes .decoded_token.
-                vals = []
-                for v in lp_dict.values():
-                    vals.append(getattr(v, "logprob", v) if not isinstance(v, float) else v)
-                ents.append(token_entropy(vals))
                 tid = c.token_ids[pos] if pos < len(c.token_ids) else None
+                d, s = position_entropies(lp_dict, tid)
+                ents.append(d)
+                samp.append(s)
                 texts.append(self._tokenizer.decode([tid]) if tid is not None else "")
             # Account for the tokens this call consumed, like query() does.
             self.usage.n_calls += 1
@@ -479,8 +536,11 @@ class VLLMLM(AbstractLanguageModel):
             results.append({
                 "text": c.text,
                 "token_entropies": ents,
+                # None at positions where the sampled token was absent.
+                "token_sampled_neg_plogp": samp,
                 "token_texts": texts,
                 "n_tokens": len(c.token_ids),
+                "finish_reason": getattr(c, "finish_reason", None),
             })
         self.usage.n_batches += 1
         return results

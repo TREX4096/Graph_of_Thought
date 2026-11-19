@@ -94,6 +94,10 @@ def extract_answer(text: str) -> str:
 # Normalisation
 # ----------------------------------------------------------------------
 _STRIP = [
+    # LaTeX escaped dollar: R1 writes money answers as \$460 or \$16.00.
+    # Only a bare $ used to be stripped, so these graded wrong (2026-11-19
+    # pilot: 4 of 15 GSM8K full-chain "misses" were this).
+    (re.compile(r"\\\$"), ""),
     (re.compile(r"\\left|\\right"), ""),
     (re.compile(r"\\!|\\,|\\;|\\:|\\ "), ""),
     (re.compile(r"\\text\{[^}]*\}"), ""),
@@ -183,3 +187,33 @@ def answers_match(produced: str, truth: str, tol: float = 1e-6) -> bool:
     # Last resort, on fully normalised strings only, so it cannot
     # collapse genuinely different expressions.
     return _strip_braces(p) == _strip_braces(t)
+
+
+# ----------------------------------------------------------------------
+# Does a reasoning step already state the final answer?
+# ----------------------------------------------------------------------
+# R1 sometimes concludes INSIDE its think block ("Hence, the answer is p - q.",
+# "**Final Answer**\n\\boxed{p - q}") before </think>. That step is part of the
+# reasoning by the paper's definition, so it is pruned or kept like any other
+# - but whichever strategy keeps it hands the model its answer in stage 3.
+# The protocol is left faithful; this flag lets results be reported with and
+# without such chains.
+_FINAL_MARK = re.compile(r"final answer|\\boxed\{", re.I)
+_ANSWER_IS = re.compile(r"\banswer\s+is\b", re.I)
+
+
+def states_answer(step: str, final_answer: str) -> bool:
+    """True if ``step`` announces an answer.
+
+    An explicit marker (``final answer`` or ``\\boxed{``) counts on its own.
+    A softer "the answer is X" counts only when X matches the chain's own
+    final answer, so an intermediate "the answer is not 5" style remark
+    does not trip it.
+    """
+    if not step:
+        return False
+    if _FINAL_MARK.search(step):
+        return True
+    if final_answer and _ANSWER_IS.search(step):
+        return answers_match(extract_answer(step), final_answer)
+    return False

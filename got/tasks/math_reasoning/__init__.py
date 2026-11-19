@@ -23,16 +23,18 @@ MATH-500 answers are LaTeX expressions, where "1/2", "\\frac{1}{2}" and
 "0.5" are the same answer written three ways.
 """
 
-from .scoring import answers_match, extract_answer, normalise_answer
+from .scoring import answers_match, extract_answer, normalise_answer, states_answer
 from .prompts import (
     ANSWER_ONLY_PROMPT,
     COT_PROMPT,
+    NO_THINKING_TEXT,
+    OFFICIAL_COT_PROMPT,
     build_compressed_prefill,
     build_compressed_prompt,
 )
 
 __all__ = [
-    "answers_match", "extract_answer", "normalise_answer",
-    "COT_PROMPT", "ANSWER_ONLY_PROMPT",
+    "answers_match", "extract_answer", "normalise_answer", "states_answer",
+    "COT_PROMPT", "OFFICIAL_COT_PROMPT", "ANSWER_ONLY_PROMPT", "NO_THINKING_TEXT",
     "build_compressed_prefill", "build_compressed_prompt",
 ]

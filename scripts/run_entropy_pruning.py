@@ -44,15 +44,18 @@ import argparse
 import csv
 import json
 import os
+import subprocess
 import sys
 import time
 from typing import Any, Dict, List
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
 
 from tqdm import tqdm
 
 from got.backends import get_backend
+from got.backends.local_models import DEFAULT_SYSTEM_PROMPT
 from got.entropy import (
     apply_pruning,
     extract_thinking,
@@ -63,12 +66,16 @@ from got.entropy import (
 from got.tasks.math_reasoning import (
     ANSWER_ONLY_PROMPT,
     COT_PROMPT,
+    NO_THINKING_TEXT,
+    OFFICIAL_COT_PROMPT,
     answers_match,
     build_compressed_prefill,
     extract_answer,
+    states_answer,
 )
 
 STRATEGIES = ("low", "high", "random")
+PROMPTS = {"official": OFFICIAL_COT_PROMPT, "legacy": COT_PROMPT}
 
 
 def build_backend(args):
@@ -82,8 +89,90 @@ def build_backend(args):
         tensor_parallel_size=args.tensor_parallel_size,
         max_model_len=args.n_ctx,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        system_prompt=None if args.system_prompt == "none" else DEFAULT_SYSTEM_PROMPT,
+        top_p=args.top_p,
         **common,
     )
+
+
+def measure_both(body: str, out: Dict[str, Any], rank_by: str):
+    """Steps scored under both entropy definitions; ``.entropy`` is the ranking one.
+
+    ``H_dist_bits``     top-k distribution entropy (approximates the paper's Eq.)
+    ``H_sampled_nats``  -p ln p of the sampled token (the official code)
+    Both use the same token-to-step alignment, so step i is the same text.
+    """
+    texts = out.get("token_texts")
+    steps = measure_steps(body, out["token_entropies"], texts)
+    raw = out.get("token_sampled_neg_plogp")
+    alt = (measure_steps(body, [x if x is not None else 0.0 for x in raw], texts)
+           if raw is not None else None)
+    for i, s in enumerate(steps):
+        s.extra["H_dist_bits"] = s.entropy
+        s.extra["H_sampled_nats"] = alt[i].entropy if alt else None
+        if rank_by == "sampled" and alt:
+            s.entropy = alt[i].entropy
+    return steps
+
+
+def is_truncated(out: Dict[str, Any]) -> bool:
+    """Hit the token budget, or never closed the think block."""
+    return out.get("finish_reason") == "length" or "</think>" not in out["text"]
+
+
+def _git(*cmd: str) -> str:
+    try:
+        return subprocess.run(["git", "-C", REPO, *cmd], capture_output=True,
+                              text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ""
+
+
+def run_metadata(args, lm) -> Dict[str, Any]:
+    """Everything needed to reproduce or audit this run, minus the outputs."""
+    meta: Dict[str, Any] = {
+        "command": " ".join([sys.executable] + sys.argv),
+        "started": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "git_commit": _git("rev-parse", "HEAD") or None,
+        # Uncommitted changes mean the commit alone does not reproduce the run.
+        "git_dirty": bool(_git("status", "--porcelain", "--untracked-files=no")),
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "entropy": {
+            "top_k": args.logprobs,
+            "renormalised_over_top_k": True,
+            "log_base": 2,
+            "length_normalised": True,
+            "note": "top-k renormalised entropy is a lower bound on full-vocabulary "
+                    "entropy; use for within-chain ranking only",
+            "steps_from": "text before the first </think> (see got.entropy.extract_thinking)",
+        },
+        "system_prompt": None if args.system_prompt == "none" else DEFAULT_SYSTEM_PROMPT,
+        "latency_note": "batch wall-clock; per-instance latency is not separable "
+                        "under batched generation",
+    }
+    build = getattr(lm, "_build_prompt", None)
+    if callable(build):
+        try:
+            ex = PROMPTS[args.prompt].format(question="<QUESTION>")
+            meta["rendered_stage1_example"] = build(ex, "")
+            meta["rendered_stage3_example"] = build(
+                ex, build_compressed_prefill(
+                    "<STEP>\n\n[SKIP]", think_tags=args.think_tags,
+                    answer_cue="" if args.stage3 == "free" else "Final answer:"))
+        except Exception as exc:  # mock backends render differently
+            meta["rendered_example_error"] = repr(exc)
+    return meta
+
+
+def _r(x):
+    return None if x is None else round(x, 6)
+
+
+def steps_to_json(steps) -> List[Dict[str, Any]]:
+    return [{"i": s.index, "n_tokens": s.n_tokens, "entropy_ranked": _r(s.entropy),
+             "H_dist_bits": _r(s.extra.get("H_dist_bits")),
+             "H_sampled_nats": _r(s.extra.get("H_sampled_nats")),
+             "text": s.text} for s in steps]
 
 
 def main() -> None:
@@ -101,9 +190,25 @@ def main() -> None:
     ap.add_argument("--model-id")
     ap.add_argument("--tensor-parallel-size", type=int, default=1)
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.85)
-    ap.add_argument("--n-ctx", type=int, default=8192)
+    # Defaults follow the official implementation where our budget allows:
+    # temp 0.6 / top_p 0.95 (theirs), 16k thinking tokens (theirs: 32768).
+    ap.add_argument("--n-ctx", type=int, default=20480)
     ap.add_argument("--temperature", type=float, default=0.6)
-    ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--max-tokens", type=int, default=16384,
+                    help="stage-1 budget (full chain)")
+    ap.add_argument("--answer-max-tokens", type=int, default=4096,
+                    help="stage-3 budget for the answer after the pruned chain")
+    ap.add_argument("--prompt", choices=sorted(PROMPTS), default="official",
+                    help="'official' = the paper code's prompt; 'legacy' = our "
+                         "pre-2026-11-19 formatting prompt")
+    ap.add_argument("--stage3", choices=["free", "cue"], default="free",
+                    help="'free' = close </think> and let the model answer "
+                         "(official); 'cue' = force a 'Final answer:' line")
+    ap.add_argument("--entropy", choices=["dist", "sampled"], default="dist",
+                    help="ranking score: 'dist' = top-k distribution entropy "
+                         "(paper Eq.); 'sampled' = -p ln p of the sampled token "
+                         "(official code). Both are always logged.")
     ap.add_argument("--logprobs", type=int, default=20,
                     help="top-k for the entropy estimate; higher is tighter")
     ap.add_argument("--seed", type=int, default=42)
@@ -116,6 +221,12 @@ def main() -> None:
                     default=True, help="wrap the pruned chain in <think> tags")
     ap.add_argument("--no-think-tags", dest="think_tags", action="store_false",
                     help="prefill the chain without think tags (instruct models)")
+    # DeepSeek advises no system prompt for the R1 distills, and the default
+    # GoT one says "Do not add explanations" - the opposite of what this
+    # experiment measures. Runs before 2026-11-19 used "default".
+    ap.add_argument("--system-prompt", choices=["none", "default"], default="none",
+                    help="vLLM only: 'none' omits the system turn; 'default' uses "
+                         "the GoT system prompt")
     args = ap.parse_args()
 
     with open(args.data, newline="", encoding="utf-8") as fh:
@@ -127,9 +238,23 @@ def main() -> None:
     os.makedirs(args.out, exist_ok=True)
     print(f"Dataset   : {args.data}  ({len(rows)} problems)")
     print(f"Backend   : {args.backend}  {args.model_id or ''}")
-    print(f"Ratios    : {args.ratios}   Strategies: {args.strategies}\n")
+    print(f"Ratios    : {args.ratios}   Strategies: {args.strategies}")
+    print(f"Prompt    : {args.prompt}   stage 3: {args.stage3}   rank by: {args.entropy}\n")
+    cot = PROMPTS[args.prompt]
+    cue = "" if args.stage3 == "free" else "Final answer:"
+    answer_budget = args.answer_max_tokens if args.stage3 == "free" else 256
 
     lm = build_backend(args)
+    meta = run_metadata(args, lm)
+
+    # Full per-instance record of every model call - raw output, steps with
+    # their entropies, pruned indices, prefill, latency - one JSON object per
+    # line, flushed per batch so an interrupted run keeps what it produced.
+    rp = os.path.join(args.out, f"{tag}_records.jsonl")
+    rec_fh = open(rp, "w", encoding="utf-8")
+
+    def record(obj: Dict[str, Any]) -> None:
+        rec_fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
     # ---------------- Stage 1: full chains, with entropy ----------------
     print("Stage 1/3  generating full chains with token entropy")
@@ -137,17 +262,34 @@ def main() -> None:
     t0 = time.time()
     for i in tqdm(range(0, len(rows), args.batch), unit="batch"):
         chunk = rows[i: i + args.batch]
-        prompts = [COT_PROMPT.format(question=r["question"]) for r in chunk]
+        prompts = [cot.format(question=r["question"]) for r in chunk]
+        tb = time.time()
         outs = lm.generate_with_entropy(
             prompts, max_tokens=args.max_tokens, logprobs=args.logprobs)
+        lat = round(time.time() - tb, 3)
         for r, o in zip(chunk, outs):
             body = extract_thinking(o["text"])
-            steps = measure_steps(body, o["token_entropies"], o.get("token_texts"))
+            steps = measure_both(body, o, args.entropy)
+            ans = extract_answer(o["text"])
+            trunc = is_truncated(o)
+            # Steps inside the think block that already state the answer.
+            ans_steps = [s.index for s in steps if states_answer(s.text, ans)]
             chains.append({
                 "id": r.get("id"), "question": r["question"], "truth": r["answer"],
                 "text": o["text"], "steps": steps, "n_tokens": o.get("n_tokens", 0),
-                "full_answer": extract_answer(o["text"]),
+                "full_answer": ans, "truncated": trunc, "answer_steps": ans_steps,
             })
+            record({
+                "stage": "full", "id": r.get("id"), "question": r["question"],
+                "truth": r["answer"], "raw_text": o["text"], "thinking": body,
+                "n_tokens": o.get("n_tokens", 0),
+                "finish_reason": o.get("finish_reason"), "truncated": trunc,
+                "answer_steps": ans_steps,
+                "steps": steps_to_json(steps),
+                "answer": ans, "correct": int(answers_match(ans, r["answer"])),
+                "batch_latency_s": lat, "batch_size": len(chunk),
+            })
+        rec_fh.flush()
     gen_s = time.time() - t0
 
     # Per-instance rows for EVERY stage, not just the pruned ones. The
@@ -166,14 +308,26 @@ def main() -> None:
                 sum(s.entropy for s in c["steps"]) / len(c["steps"]), 4
             ) if c["steps"] else 0.0,
             "mean_entropy_pruned": 0.0,
+            "truncated": int(c["truncated"]),
+            "answer_in_think": int(bool(c["answer_steps"])),
+            "answer_step_kept": "-",
         })
 
+    # Truncated chains (budget hit, or no </think>) are KEPT in every
+    # accuracy - the official code silently drops them, which only counts
+    # the chains that finished - and also reported separately.
+    trunc_ids = {c["id"] for c in chains if c["truncated"]}
+    n_complete = len(chains) - len(trunc_ids)
     base_correct = sum(r["correct"] for r in per_instance if r["strategy"] == "full")
+    base_correct_complete = sum(r["correct"] for r in per_instance
+                                if r["strategy"] == "full" and not r["truncated"])
     base_tokens = sum(c["n_tokens"] for c in chains) / max(1, len(chains))
     mean_steps = sum(len(c["steps"]) for c in chains) / max(1, len(chains))
     print(f"\n  full chain: acc {base_correct/len(chains):.1%}  "
           f"mean tokens {base_tokens:.0f}  mean steps {mean_steps:.1f}  "
           f"({gen_s:.0f}s)")
+    print(f"  truncated chains: {len(trunc_ids)}/{len(chains)} "
+          f"(kept in all accuracies; complete-only figures also reported)")
 
     if mean_steps < 2:
         print("\n  !! WARNING: chains average fewer than 2 steps, so there is")
@@ -181,52 +335,106 @@ def main() -> None:
         print("     separated steps - check the prompt before trusting results.")
 
     # ---------------- Stage 2: no-reasoning control ----------------
-    print("\nStage 2/3  answer-only control (the floor to beat)")
+    # Reasoning models: same prompt as stage 1, with the think block closed
+    # for the model ("NoThinking"), then a free answer under the stage-3
+    # budget. Asking an R1 model for "no reasoning" with a 96-token cap only
+    # measured truncation (0/4 on 2026-11-19). Instruct models (no think
+    # tags) keep the old answer-only prompt.
+    nothink = args.think_tags
+    print("\nStage 2/3  no-reasoning control (the floor to beat): "
+          + ("closed think block" if nothink else "answer-only prompt"))
     ctrl_correct = 0
     for i in tqdm(range(0, len(rows), args.batch), unit="batch"):
         chunk = rows[i: i + args.batch]
-        outs = lm.generate_with_entropy(
-            [ANSWER_ONLY_PROMPT.format(question=r["question"]) for r in chunk],
-            max_tokens=96, logprobs=1)
+        if nothink:
+            ctrl_prompts = [cot.format(question=r["question"]) for r in chunk]
+            ctrl_pre = build_compressed_prefill(NO_THINKING_TEXT, think_tags=True,
+                                                answer_cue="")
+            ctrl_prefills = [ctrl_pre] * len(chunk)
+            ctrl_budget = answer_budget
+        else:
+            ctrl_prompts = [ANSWER_ONLY_PROMPT.format(question=r["question"]) for r in chunk]
+            ctrl_prefills, ctrl_budget = None, 96
+        tb = time.time()
+        outs = lm.generate_with_entropy(ctrl_prompts, max_tokens=ctrl_budget,
+                                        logprobs=1, prefills=ctrl_prefills)
+        lat = round(time.time() - tb, 3)
         for r, o in zip(chunk, outs):
             ans = extract_answer(o["text"])
             hit = answers_match(ans, r["answer"])
             ctrl_correct += hit
+            record({
+                "stage": "none", "id": r.get("id"), "truth": r["answer"],
+                "mode": "nothinking_prefill" if nothink else "answer_only_prompt",
+                "prefill": ctrl_prefills[0] if ctrl_prefills else None,
+                "raw_text": o["text"], "answer": ans, "correct": int(hit),
+                "finish_reason": o.get("finish_reason"),
+                "answer_tokens": o.get("n_tokens", 0),
+                "batch_latency_s": lat, "batch_size": len(chunk),
+            })
             per_instance.append({
                 "id": r.get("id"), "ratio": "-", "strategy": "none",
                 "correct": int(hit), "answer": ans, "truth": r["answer"],
                 "n_steps": 0, "n_pruned": 0,
                 "tokens_before": 0, "tokens_after": 0,
                 "mean_entropy_kept": 0.0, "mean_entropy_pruned": 0.0,
+                "truncated": int(r.get("id") in trunc_ids),
+                "answer_in_think": "-", "answer_step_kept": "-",
             })
-    print(f"\n  answer only: acc {ctrl_correct/len(rows):.1%}")
+    print(f"\n  no-reasoning control: acc {ctrl_correct/len(rows):.1%}")
+
+    # Chains whose think block already states the answer, and those that do not.
+    ait_ids = {c["id"] for c in chains if c["answer_steps"]}
+    n_clean = len(chains) - len(ait_ids)
+    base_correct_clean = sum(r["correct"] for r in per_instance
+                             if r["strategy"] == "full" and r["id"] not in ait_ids)
+    print(f"  chains stating the answer inside <think>: {len(ait_ids)}/{len(chains)}")
 
     # ---------------- Stage 3: prune and re-answer ----------------
     print("\nStage 3/3  pruning and re-answering")
     results: List[Dict[str, Any]] = []
     for ratio in args.ratios:
         for strat in args.strategies:
-            correct, tok_before, tok_after = 0, 0, 0
+            correct, correct_complete, tok_before, tok_after = 0, 0, 0, 0
+            correct_clean, ans_kept = 0, 0
             for i in tqdm(range(0, len(chains), args.batch),
                           desc=f"  {strat:<6} r={ratio}", unit="batch"):
                 chunk = chains[i: i + args.batch]
-                prompts, prefills, reports = [], [], []
+                prompts, prefills, reports, pidx = [], [], [], []
                 for c in chunk:
                     idx = select_to_prune(c["steps"], ratio, strat, args.seed)
+                    pidx.append(idx)
                     pruned = apply_pruning(c["steps"], idx)
                     reports.append(pruning_report(c["steps"], idx))
                     # The question goes in the user turn; the pruned chain is
                     # pre-filled into the ASSISTANT turn, so the model resumes
                     # its own reasoning rather than reading someone else's.
-                    prompts.append(COT_PROMPT.format(question=c["question"]))
+                    prompts.append(cot.format(question=c["question"]))
                     prefills.append(build_compressed_prefill(
-                        pruned, think_tags=args.think_tags))
+                        pruned, think_tags=args.think_tags, answer_cue=cue))
+                tb = time.time()
                 outs = lm.generate_with_entropy(
-                    prompts, max_tokens=256, logprobs=1, prefills=prefills)
-                for c, o, rep in zip(chunk, outs, reports):
+                    prompts, max_tokens=answer_budget, logprobs=1, prefills=prefills)
+                lat = round(time.time() - tb, 3)
+                for c, o, rep, idx, pre in zip(chunk, outs, reports, pidx, prefills):
                     ans = extract_answer(o["text"])
                     hit = answers_match(ans, c["truth"])
                     correct += hit
+                    correct_complete += hit and not c["truncated"]
+                    correct_clean += hit and not c["answer_steps"]
+                    kept = [j for j in c["answer_steps"] if j not in set(idx)]
+                    ans_kept += bool(kept)
+                    record({
+                        "stage": "pruned", "id": c["id"], "ratio": ratio,
+                        "strategy": strat, "pruned_idx": idx, "prefill": pre,
+                        "answer_steps": c["answer_steps"], "answer_steps_kept": kept,
+                        "raw_text": o["text"], "answer": ans, "correct": int(hit),
+                        "truth": c["truth"], "report": rep,
+                        "chain_truncated": c["truncated"],
+                        "finish_reason": o.get("finish_reason"),
+                        "answer_tokens": o.get("n_tokens", 0),
+                        "batch_latency_s": lat, "batch_size": len(chunk),
+                    })
                     tok_before += rep["tokens_before"]
                     tok_after += rep["tokens_after"]
                     per_instance.append({
@@ -237,10 +445,21 @@ def main() -> None:
                         "tokens_after": rep["tokens_after"],
                         "mean_entropy_kept": round(rep["mean_entropy_kept"], 4),
                         "mean_entropy_pruned": round(rep["mean_entropy_pruned"], 4),
+                        "truncated": int(c["truncated"]),
+                        "answer_in_think": int(bool(c["answer_steps"])),
+                        "answer_step_kept": int(bool(kept)) if c["answer_steps"] else "-",
                     })
+            rec_fh.flush()
             results.append({
                 "ratio": ratio, "strategy": strat,
                 "accuracy": correct / len(chains),
+                "correct": correct,
+                "accuracy_complete_chains": (correct_complete / n_complete
+                                             if n_complete else None),
+                # Chains with no answer statement inside <think>: nothing to leak.
+                "accuracy_no_answer_in_think": (correct_clean / n_clean
+                                                if n_clean else None),
+                "answer_step_kept": ans_kept,
                 "token_reduction": 1 - tok_after / max(1, tok_before),
             })
 
@@ -254,11 +473,35 @@ def main() -> None:
     for r in results:
         print(f"{r['strategy']:<9} {r['ratio']:6.2f} {r['accuracy']:9.1%} "
               f"{r['accuracy']-base_acc:+9.1%} {r['token_reduction']:10.1%}")
+    if trunc_ids and n_complete:
+        print(f"\ncomplete chains only (n={n_complete}): full "
+              f"{base_correct_complete/n_complete:.1%}  " + "  ".join(
+                  f"{r['strategy']}@{r['ratio']} {r['accuracy_complete_chains']:.1%}"
+                  for r in results))
+    if ait_ids:
+        print(f"\nanswer stated inside <think> in {len(ait_ids)}/{len(chains)} chains; "
+              f"answer step survived pruning in: " + "  ".join(
+                  f"{r['strategy']}@{r['ratio']} {r['answer_step_kept']}/{len(ait_ids)}"
+                  for r in results))
+        if n_clean:
+            print(f"without those chains (n={n_clean}): full "
+                  f"{base_correct_clean/n_clean:.1%}  " + "  ".join(
+                      f"{r['strategy']}@{r['ratio']} {r['accuracy_no_answer_in_think']:.1%}"
+                      for r in results))
 
+    rec_fh.close()
+    meta["finished"] = time.strftime("%Y-%m-%d %H:%M:%S %Z")
     summary = {
         "config": vars(args),
-        "baseline": {"accuracy": base_acc, "mean_tokens": base_tokens,
-                     "mean_steps": mean_steps},
+        "meta": meta,
+        "baseline": {"accuracy": base_acc, "correct": base_correct, "n": len(chains),
+                     "mean_tokens": base_tokens, "mean_steps": mean_steps,
+                     "n_truncated": len(trunc_ids),
+                     "n_answer_in_think": len(ait_ids),
+                     "accuracy_no_answer_in_think": (base_correct_clean / n_clean
+                                                     if n_clean else None),
+                     "accuracy_complete_chains": (base_correct_complete / n_complete
+                                                  if n_complete else None)},
         "answer_only": {"accuracy": ctrl_correct / len(rows)},
         "pruned": results,
     }
@@ -286,7 +529,7 @@ def main() -> None:
                   f"{best_low - best_other:+.1%} against the controls. Either the "
                   f"chains carry little redundancy, or segmentation is wrong.")
 
-    print(f"\nSummary  : {jp}\nPer-item : {cp}")
+    print(f"\nSummary  : {jp}\nPer-item : {cp}\nRecords  : {rp}")
 
 
 if __name__ == "__main__":

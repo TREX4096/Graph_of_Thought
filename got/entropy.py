@@ -66,19 +66,40 @@ SKIP_TOKEN = "[SKIP]"
 # ----------------------------------------------------------------------
 # Segmentation
 # ----------------------------------------------------------------------
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
 THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
 def extract_thinking(text: str) -> str:
-    """Return the content between <think> tags, or the whole text if absent.
+    """Return only the reasoning part of a completion - never the answer section.
 
-    Reasoning models emit their chain inside <think>...</think>. Instruct
-    models such as Qwen2.5 do not, and simply write the chain followed by
-    the answer - so falling back to the whole string keeps this usable for
-    both, which matters because our GPU budget runs an instruct model.
+    Four shapes occur in practice:
+
+    * ``<think>R</think> A`` - the model opened and closed the block: return R.
+    * ``R</think> A`` - the chat template opened the block itself. The
+      DeepSeek-R1 distills end their generation prompt with ``<think>\\n``, so
+      the completion starts *inside* the block and contains only the closing
+      tag. Return the text before ``</think>``.
+    * ``<think>R`` (no close, e.g. truncated at max_tokens): return R.
+    * no tags at all (instruct models such as Qwen2.5): return the whole text.
+
+    The second shape is the one that matters. Before 2026-11-19 it fell
+    through to "whole text", so the post-``</think>`` recap and the
+    ``Final answer: \\boxed{..}`` line were segmented as reasoning steps. Those
+    copy-the-result steps are the lowest-entropy text in the chain, so
+    low-entropy pruning removed the answer while high-entropy pruning kept it
+    and handed it back to the model in the stage-3 prefill - which
+    invalidated every R1 entropy run before that date.
     """
     m = THINK_BLOCK.search(text)
-    return m.group(1).strip() if m else text.strip()
+    if m:
+        return m.group(1).strip()
+    close = text.find(THINK_CLOSE)
+    if close >= 0:
+        return text[:close].replace(THINK_OPEN, "").strip()
+    return text.replace(THINK_OPEN, "", 1).strip() if text.lstrip().startswith(THINK_OPEN) \
+        else text.strip()
 
 
 def segment_steps(text: str, delimiter: str = STEP_DELIMITER) -> List[str]:

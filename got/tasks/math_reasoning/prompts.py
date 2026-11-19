@@ -30,6 +30,28 @@ Problem: {question}
 """
 
 
+# The prompt used by the paper's official implementation
+# (staymylove/COT_Compresstion_via_Step_entropy @ 48cbfcf,
+# build_complete_thinking_dataset.py and build_masking_thinking_dataset.py),
+# copied verbatim including the f-string's leading newline and indentation.
+# Sent as the only (user) message, with no system prompt.
+#
+# COT_PROMPT above asks for "each step on its own line ... Final answer:",
+# and on DeepSeek-R1-Distill-Qwen-7B that moves most of the working AFTER
+# </think> into a formatted write-up - leaving only a few sentences inside
+# the think block for entropy pruning to act on (diagnostic, 2026-11-19).
+OFFICIAL_COT_PROMPT = """
+    The following is a math problem:
+
+    [Math Problem]
+
+    {question}
+
+    Your task is to solve it step by step. Please put your final answer in \\boxed{{}}.
+
+    """
+
+
 ANSWER_ONLY_PROMPT = """Solve the following problem. Give only the final answer, with no reasoning.
 
 Respond with exactly one line, in the form:
@@ -54,7 +76,8 @@ THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 
 
-def build_compressed_prefill(chain: str, think_tags: bool = True) -> str:
+def build_compressed_prefill(chain: str, think_tags: bool = True,
+                             answer_cue: str = "Final answer:") -> str:
     """Assistant-turn prefill holding the pruned chain.
 
     Returned text is appended after the generation prompt, so the model
@@ -62,11 +85,16 @@ def build_compressed_prefill(chain: str, think_tags: bool = True) -> str:
     reasoning model sees a completed think block and moves to the answer;
     without them it is plain prefilled reasoning, which suits an instruct
     model that never emits think tags at all.
+
+    ``answer_cue`` is appended after the chain. The default forces a terse
+    answer line (the protocol before 2026-11-19). ``""`` reproduces the
+    official implementation: close the think block and let the model write
+    its answer section freely (``...\\n</think>\\n\\n``), graded from \\boxed{}.
     """
     body = chain.strip()
     if think_tags:
-        return f"{THINK_OPEN}\n{body}\n{THINK_CLOSE}\n\nFinal answer:"
-    return f"{body}\n\nFinal answer:"
+        return f"{THINK_OPEN}\n{body}\n{THINK_CLOSE}\n\n{answer_cue}"
+    return f"{body}\n\n{answer_cue}"
 
 
 def build_compressed_prompt(question: str, chain: str) -> str:
@@ -77,3 +105,14 @@ def build_compressed_prompt(question: str, chain: str) -> str:
     measures the wrong thing.
     """
     return COT_PROMPT.format(question=question.strip())
+
+
+# No-thinking control for reasoning models. The old ANSWER_ONLY_PROMPT asks
+# for no reasoning, but the R1 template opens <think> regardless and a short
+# token budget cut the model off mid-thought (0/4 in the 2026-11-19
+# diagnostic) - a measure of truncation, not of answering without reasoning.
+# Instead the think block is closed for the model with this text, taken from
+# the line left commented out in the official implementation
+# (build_masking_thinking_dataset.py) and matching the "NoThinking" baseline
+# of Ma et al. (2025), and the model then writes its answer section.
+NO_THINKING_TEXT = "Okay, I think I have finished thinking."
