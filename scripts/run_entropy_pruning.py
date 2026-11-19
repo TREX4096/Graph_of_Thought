@@ -115,6 +115,57 @@ def measure_both(body: str, out: Dict[str, Any], rank_by: str):
     return steps
 
 
+def load_stage1(path: str, rows: List[Dict[str, Any]], args) -> List[Dict[str, Any]]:
+    """Rebuild stage-1 chains from an earlier run's records instead of sampling.
+
+    Lets two stage-3 variants (e.g. free vs cue) prune the *same* chains, so
+    any difference between them is the variant, not resampling noise. The
+    answer, truncation and answer-in-think flags are recomputed with the
+    current code; step texts and entropies are taken as recorded.
+    """
+    from got.entropy import StepMeasurement
+
+    src_summary = path.replace("_records.jsonl", "_summary.json")
+    if os.path.exists(src_summary):
+        cfg = json.load(open(src_summary, encoding="utf-8")).get("config", {})
+        for key in ("model_id", "prompt", "logprobs"):
+            if key in cfg and cfg[key] != getattr(args, key):
+                sys.exit(f"--reuse-stage1: {key} differs from the source run "
+                         f"({cfg[key]!r} vs {getattr(args, key)!r})")
+    full = {}
+    for line in open(path, encoding="utf-8"):
+        r = json.loads(line)
+        if r.get("stage") == "full":
+            full[str(r["id"])] = r
+    key = "H_dist_bits" if args.entropy == "dist" else "H_sampled_nats"
+    chains = []
+    for row in rows:
+        r = full.get(str(row.get("id")))
+        if r is None:
+            sys.exit(f"--reuse-stage1: problem id {row.get('id')} not in {path}")
+        steps = []
+        for s in r["steps"]:
+            h = s.get(key)
+            if h is None:
+                sys.exit(f"--reuse-stage1: step score {key} missing in {path}")
+            st = StepMeasurement(index=s["i"], text=s["text"], n_tokens=s["n_tokens"],
+                                 entropy=h, total_entropy=h * s["n_tokens"])
+            st.extra.update({"H_dist_bits": s.get("H_dist_bits"),
+                             "H_sampled_nats": s.get("H_sampled_nats")})
+            steps.append(st)
+        text = r["raw_text"]
+        ans = extract_answer(text)
+        chains.append({
+            "id": r["id"], "question": r["question"], "truth": r["truth"],
+            "text": text, "steps": steps, "n_tokens": r["n_tokens"],
+            "full_answer": ans,
+            "truncated": (r.get("finish_reason") == "length" or "</think>" not in text),
+            "answer_steps": [s.index for s in steps if states_answer(s.text, ans)],
+            "_record": r,
+        })
+    return chains
+
+
 def is_truncated(out: Dict[str, Any]) -> bool:
     """Hit the token budget, or never closed the think block."""
     return out.get("finish_reason") == "length" or "</think>" not in out["text"]
@@ -209,6 +260,12 @@ def main() -> None:
                     help="ranking score: 'dist' = top-k distribution entropy "
                          "(paper Eq.); 'sampled' = -p ln p of the sampled token "
                          "(official code). Both are always logged.")
+    ap.add_argument("--levels", nargs="+", default=None,
+                    help="keep only rows whose 'level' column is one of these "
+                         "(MATH-500: 1-5); applied before --limit")
+    ap.add_argument("--reuse-stage1", default=None, metavar="RECORDS_JSONL",
+                    help="take stage-1 chains from an earlier run's "
+                         "*_records.jsonl instead of generating them")
     ap.add_argument("--logprobs", type=int, default=20,
                     help="top-k for the entropy estimate; higher is tighter")
     ap.add_argument("--seed", type=int, default=42)
@@ -231,6 +288,10 @@ def main() -> None:
 
     with open(args.data, newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
+    if args.levels:
+        if rows and "level" not in rows[0]:
+            sys.exit(f"--levels: {args.data} has no 'level' column")
+        rows = [r for r in rows if str(r.get("level")) in set(args.levels)]
     if args.limit:
         rows = rows[: args.limit]
 
@@ -257,39 +318,50 @@ def main() -> None:
         rec_fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
     # ---------------- Stage 1: full chains, with entropy ----------------
-    print("Stage 1/3  generating full chains with token entropy")
     chains: List[Dict[str, Any]] = []
     t0 = time.time()
-    for i in tqdm(range(0, len(rows), args.batch), unit="batch"):
-        chunk = rows[i: i + args.batch]
-        prompts = [cot.format(question=r["question"]) for r in chunk]
-        tb = time.time()
-        outs = lm.generate_with_entropy(
-            prompts, max_tokens=args.max_tokens, logprobs=args.logprobs)
-        lat = round(time.time() - tb, 3)
-        for r, o in zip(chunk, outs):
-            body = extract_thinking(o["text"])
-            steps = measure_both(body, o, args.entropy)
-            ans = extract_answer(o["text"])
-            trunc = is_truncated(o)
-            # Steps inside the think block that already state the answer.
-            ans_steps = [s.index for s in steps if states_answer(s.text, ans)]
-            chains.append({
-                "id": r.get("id"), "question": r["question"], "truth": r["answer"],
-                "text": o["text"], "steps": steps, "n_tokens": o.get("n_tokens", 0),
-                "full_answer": ans, "truncated": trunc, "answer_steps": ans_steps,
-            })
-            record({
-                "stage": "full", "id": r.get("id"), "question": r["question"],
-                "truth": r["answer"], "raw_text": o["text"], "thinking": body,
-                "n_tokens": o.get("n_tokens", 0),
-                "finish_reason": o.get("finish_reason"), "truncated": trunc,
-                "answer_steps": ans_steps,
-                "steps": steps_to_json(steps),
-                "answer": ans, "correct": int(answers_match(ans, r["answer"])),
-                "batch_latency_s": lat, "batch_size": len(chunk),
-            })
+    if args.reuse_stage1:
+        print(f"Stage 1/3  reusing chains from {args.reuse_stage1}")
+        chains = load_stage1(args.reuse_stage1, rows, args)
+        for c in chains:
+            r = dict(c.pop("_record"))
+            r.update({"reused_from": args.reuse_stage1, "answer": c["full_answer"],
+                      "correct": int(answers_match(c["full_answer"], c["truth"])),
+                      "truncated": c["truncated"], "answer_steps": c["answer_steps"]})
+            record(r)
         rec_fh.flush()
+    else:
+        print("Stage 1/3  generating full chains with token entropy")
+        for i in tqdm(range(0, len(rows), args.batch), unit="batch"):
+            chunk = rows[i: i + args.batch]
+            prompts = [cot.format(question=r["question"]) for r in chunk]
+            tb = time.time()
+            outs = lm.generate_with_entropy(
+                prompts, max_tokens=args.max_tokens, logprobs=args.logprobs)
+            lat = round(time.time() - tb, 3)
+            for r, o in zip(chunk, outs):
+                body = extract_thinking(o["text"])
+                steps = measure_both(body, o, args.entropy)
+                ans = extract_answer(o["text"])
+                trunc = is_truncated(o)
+                # Steps inside the think block that already state the answer.
+                ans_steps = [s.index for s in steps if states_answer(s.text, ans)]
+                chains.append({
+                    "id": r.get("id"), "question": r["question"], "truth": r["answer"],
+                    "text": o["text"], "steps": steps, "n_tokens": o.get("n_tokens", 0),
+                    "full_answer": ans, "truncated": trunc, "answer_steps": ans_steps,
+                })
+                record({
+                    "stage": "full", "id": r.get("id"), "question": r["question"],
+                    "truth": r["answer"], "raw_text": o["text"], "thinking": body,
+                    "n_tokens": o.get("n_tokens", 0),
+                    "finish_reason": o.get("finish_reason"), "truncated": trunc,
+                    "answer_steps": ans_steps,
+                    "steps": steps_to_json(steps),
+                    "answer": ans, "correct": int(answers_match(ans, r["answer"])),
+                    "batch_latency_s": lat, "batch_size": len(chunk),
+                })
+            rec_fh.flush()
     gen_s = time.time() - t0
 
     # Per-instance rows for EVERY stage, not just the pruned ones. The
@@ -348,8 +420,10 @@ def main() -> None:
         chunk = rows[i: i + args.batch]
         if nothink:
             ctrl_prompts = [cot.format(question=r["question"]) for r in chunk]
+            # Same stage-3 mode as the pruned cells (free, or forced cue), so
+            # the floor is measured under the same answering conditions.
             ctrl_pre = build_compressed_prefill(NO_THINKING_TEXT, think_tags=True,
-                                                answer_cue="")
+                                                answer_cue=cue)
             ctrl_prefills = [ctrl_pre] * len(chunk)
             ctrl_budget = answer_budget
         else:

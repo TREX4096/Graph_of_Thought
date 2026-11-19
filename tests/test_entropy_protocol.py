@@ -145,6 +145,25 @@ class TestPositionEntropies:
         assert position_entropies({1: _LP(-0.1)}, 5)[1] is None
 
 
+def test_levels_filter(tmp_path):
+    data = tmp_path / "lv.csv"
+    with open(data, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["id", "question", "answer", "level"])
+        w.writeheader()
+        for i, lv in enumerate(["1", "4", "5", "2", "5"]):
+            w.writerow({"id": i, "question": f"q{i}", "answer": "18", "level": lv})
+    out = tmp_path / "o"
+    proc = subprocess.run(
+        [sys.executable, os.path.join(REPO, "scripts", "run_entropy_pruning.py"),
+         "--data", str(data), "--backend", "mock", "--levels", "4", "5",
+         "--ratios", "0.5", "--strategies", "low", "--out", str(out)],
+        capture_output=True, text=True, cwd=REPO, timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    ids = [json.loads(l)["id"] for l in open(out / "lv_records.jsonl", encoding="utf-8")
+           if json.loads(l)["stage"] == "full"]
+    assert ids == ["1", "2", "4"]
+
+
 class TestBuildMessages:
     def test_default_has_system_turn(self):
         msgs = build_messages("Q")
@@ -199,6 +218,28 @@ def test_runner_writes_per_instance_records(tmp_path):
     assert summary["baseline"]["n_truncated"] == 3 and summary["baseline"]["n"] == 3
     # Mock chains include "So the final answer is 18." among their steps.
     assert summary["baseline"]["n_answer_in_think"] == 3
+
+    # Second run: reuse those stage-1 chains under the forced-answer variant.
+    out2 = tmp_path / "out_cue"
+    proc = subprocess.run(
+        [sys.executable, os.path.join(REPO, "scripts", "run_entropy_pruning.py"),
+         "--data", str(data), "--backend", "mock", "--limit", "3",
+         "--ratios", "0.5", "--out", str(out2), "--stage3", "cue",
+         "--reuse-stage1", str(out / "tiny_records.jsonl")],
+        capture_output=True, text=True, cwd=REPO, timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    recs2 = [json.loads(l) for l in open(out2 / "tiny_records.jsonl", encoding="utf-8")]
+    full2 = [r for r in recs2 if r["stage"] == "full"]
+    assert len(full2) == 3 and all(r["reused_from"] for r in full2)
+    # Same chains -> identical step texts and identical pruned indices.
+    assert [r["raw_text"] for r in full2] == [r["raw_text"] for r in by_stage["full"]]
+    idx1 = {(r["id"], r["strategy"]): r["pruned_idx"] for r in by_stage["pruned"]}
+    idx2 = {(r["id"], r["strategy"]): r["pruned_idx"]
+            for r in recs2 if r["stage"] == "pruned"}
+    assert idx1 == idx2
+    for r in recs2:
+        if r["stage"] in ("pruned", "none"):
+            assert r["prefill"].endswith("Final answer:")   # forced-answer variant
 
     with open(out / "tiny_instances.csv", newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
