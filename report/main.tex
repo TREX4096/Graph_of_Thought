@@ -1,0 +1,1177 @@
+% =====================================================================
+%  End-term report, B.Tech Project (Semester VII, 2026-27)
+%  Causality-Preserving Graph Coarsening for Efficient LLM Reasoning
+%  Compile with pdfLaTeX (Overleaf default). Single file, no external images.
+% =====================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf,labelsep=colon}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt}
+\usepackage{titlesec}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{10pt}{4pt}
+\titlespacing*{\subsection}{0pt}{8pt}{3pt}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{1.2em}
+\setlength{\parskip}{2pt}
+\renewcommand{\arraystretch}{1.12}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% Series colours (validated categorical palette; values also given in tables)
+\definecolor{lowc}{HTML}{2A78D6}
+\definecolor{highc}{HTML}{EB6834}
+\definecolor{randc}{HTML}{1BAF7A}
+\definecolor{inkm}{HTML}{555555}
+\definecolor{dimc}{HTML}{8A8A8A}   % dominated / non-focal points
+
+\makeatletter
+\renewcommand\@biblabel\cite{cot}{[#1].}
+\makeatother
+
+\begin{document}
+
+% ------------------------------------------------------------------ header
+\begin{center}
+\includegraphics[width=2.2cm]{IITD-_logo.png}\\[4pt]
+{\large Dept of Electrical Engineering, IIT Delhi}\\[2pt]
+Course Code : ELD411\\
+Academic Year : 2026 - 2027, Semester - I\\[8pt]
+{\Large\bfseries Causality-Preserving Graph Coarsening for Efficient LLM Reasoning}\\[6pt]
+{\large Replicating Graph of Thoughts and Testing Step Entropy as a Criterion\\ for Compressing Reasoning}\\[8pt]
+Prasoon Raj (2023EE10708), \quad Nikhil Bansal (2023EE10787)\\[2pt]
+Guide: Subhanu Halder (PhD Scholar) \qquad Supervisor: Prof. Sandeep Kumar
+\end{center}
+
+\noindent\textbf{Abstract:} Structured prompting schemes such as Graph of Thoughts (GoT) make a
+language model more accurate by generating many intermediate ``thoughts'', but they multiply
+inference cost. This project aims to compress a reasoning graph, reducing both the number of
+vertices and the tokens per vertex, while preserving the causal dependencies that carry
+information to the answer. Two results are reported. First, GoT and its four baselines were
+rebuilt on a single open-weights engine (Qwen2.5-7B-Instruct, vLLM): every structural claim of the
+paper reproduces exactly, but its quality claim does not; a corrected Tree of Thoughts (ToT)
+baseline reaches 11.1\% lower error than GoT at 3.6$\times$ fewer tokens, and GoT spends about
+65\% of its 7{,}910 tokens per instance on aggregation. Second, step entropy (ICLR 2026) was
+tested as a cheap criterion for deciding which reasoning to discard. An audit of our own pipeline
+found that the chat template of the reasoning model leaked the final answer into the pruned
+reasoning, which invalidated all earlier entropy results. After fixing it and aligning with the
+authors' official code, on 262 hard MATH-500 problems with DeepSeek-R1-Distill-Qwen-7B,
+low-entropy pruning preserves accuracy (81\% at 50\% pruning, equal to the full chain) but so do
+high-entropy and random pruning. When the model must answer directly from the pruned chain,
+low-entropy pruning is never better than the controls and, on the 101 chains that do not state
+the answer inside the reasoning, is significantly worse than high-entropy pruning at 80\% pruning
+(22 vs 39 correct, exact McNemar $p=0.0009$). Entropy is therefore not adopted as the vertex
+criterion for graph coarsening.
+
+\vspace{4pt}
+\noindent The use of artificial intelligence (AI) tools (if any), including large language models,
+has been appropriately disclosed. All analysis, interpretations, and conclusions presented in this
+thesis are our own.
+
+\vspace{10pt}
+\noindent Signature of student 1: ................ \hfill Signature of student 2: ................\\[8pt]
+Signature of the adviser: ................
+
+\newpage
+
+% ------------------------------------------------------------------ 1
+\section{Introduction}
+
+A transformer language model spends the same amount of computation on every token it emits and
+cannot, on its own, allocate more effort to a harder question. Chain-of-Thought (CoT) prompting
+\cite{cot} showed that asking the model to write intermediate steps before the answer raises accuracy
+substantially, because the written chain \emph{is} additional computation: one forward pass per
+token. Later schemes generalise the chain into richer structures. Self-Consistency (CoT-SC) \cite{sc}
+samples several chains and selects among them; Tree of Thoughts (ToT) \cite{tot} branches, scores and
+backtracks; and Graph of Thoughts (GoT) \cite{got} allows a thought to be built from several earlier
+thoughts at once (aggregation), so that the reasoning trace becomes a directed acyclic graph.
+Each step up in structure buys accuracy by generating more thoughts, and therefore more tokens.
+
+That cost is the problem this project addresses. In our measurements GoT consumes 7{,}910 tokens
+per instance on 64-element sorting, against 520 for direct prompting: a factor of 15. The cost of
+a reasoning graph factorises approximately as
+\begin{equation}
+  \text{cost} \;\approx\; |V| \times \overline{\text{tokens per vertex}},
+\end{equation}
+where $|V|$ is the number of thoughts. The fast-growing literature on chain-of-thought compression
+\cite{cod,tokenskip,coconut} acts only on the second factor: it shortens the content of each step, because a chain has
+no structure to remove. A graph does. GoT generates several candidates per operation and keeps
+one, and it performs many aggregations whose outputs are full-length intermediate results. The
+project's premise is that the first factor, $|V|$, can be reduced by \emph{coarsening} the graph,
+provided the operation respects what an edge means. In a reasoning graph an edge $(a,b)$ means
+that the text of $a$ was literally an input that produced $b$; it encodes causality, not
+similarity. Classical graph reduction \cite{loukas} merges similar vertices while preserving spectral or
+cut properties, and those guarantees do not transfer. The invariant we must preserve is
+reachability of every surviving vertex to the final thought.
+
+The mid-term review covered the replication framework, the structural verification of GoT and a
+first cost characterisation, and it proposed borrowing compression ideas from the chain
+literature. It left open which vertices can be removed without harm. The natural answer is the
+marginal contribution of each vertex, but measuring it needs one ablation run per vertex and is
+far too expensive to use as an operator. A recent ICLR 2026 paper \cite{entropy} proposes a quantity that
+is free to compute: \emph{step entropy}, the average uncertainty of the model while it generated
+a step. It reports that about 80\% of low-entropy steps in a long reasoning chain can be removed
+with little loss. If that held, entropy would be an attractive criterion for graph coarsening.
+This report therefore has the following objectives:
+\begin{enumerate}[label=(\roman*)]
+  \item to report the completed GoT replication with corrected baselines, separating the
+        model-independent structural claims from the model-dependent quality claim, and to
+        locate where the cost of a reasoning graph accumulates;
+  \item to reproduce the static step-entropy pruning experiment of \cite{entropy} on GSM8K and MATH-500,
+        with the high-entropy and random controls that make such a result interpretable;
+  \item to audit that pipeline end to end, compare it line by line with the authors' official
+        implementation, and document every deviation from the paper and the reason for it; and
+  \item to decide, on measured evidence, whether step entropy should become the vertex criterion
+        of the coarsening operator, and to set out the plan for the next semester.
+\end{enumerate}
+
+% ------------------------------------------------------------------ 2
+\section{Computational Setup}
+
+\subsection{Reasoning graphs and the replication framework}
+
+Following \cite{got}, two graphs are kept separate. The \emph{Graph of Operations} (GoO) is the plan,
+built by hand before a run: its vertices are operations such as Generate, Aggregate, Improve,
+Score and KeepBest. The \emph{Graph Reasoning State} is what a run produces: its vertices are
+thoughts. The state graph is built by a single loop that executes the operations in topological
+order (which is required, because with aggregation an operation can have several predecessors):
+for every thought an operation creates, an edge is added from each parent thought. Only Generate,
+Aggregate and Improve create vertices; Score and KeepBest annotate and filter. Aggregation creates
+a vertex with in-degree greater than one, which a tree cannot contain, so this is a structural
+property of GoT rather than a design preference. Figure~\ref{fig:goo} shows the plan for sorting,
+which is merge sort executed by the language model.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[node distance=4mm and 7mm, >=Stealth,
+  op/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, inner sep=3pt, fill=black!3},
+  ag/.style={op, draw=highc, fill=highc!8}]
+\node[op] (in) {Input\\64 digits};
+\node[op, right=of in] (sp) {Split\\4 $\times$ 16};
+\node[op, right=of sp] (so) {Generate $k{=}3$\\sort each chunk\\Score, KeepBest};
+\node[ag, right=of so] (m1) {Aggregate $k{=}10$\\merge 16+16\\(2 merges)};
+\node[ag, right=of m1] (m2) {Aggregate $k{=}10$\\merge 32+32\\(1 merge)};
+\node[op, right=of m2] (rf) {Improve $\times$10\\Score, KeepBest\\(incumbent kept)};
+\draw[->] (in) -- (sp); \draw[->] (sp) -- (so); \draw[->] (so) -- (m1);
+\draw[->] (m1) -- (m2); \draw[->] (m2) -- (rf);
+\end{tikzpicture}
+\caption{Graph of Operations for GoT sorting. Shaded (orange) operations are aggregations; each
+creates thoughts with an edge from every input, so the reasoning state is a DAG and not a tree.
+The final refinement scores the incumbent alongside the candidates (section 4.1).}
+\label{fig:goo}
+\end{figure}
+
+All five schemes (IO, CoT, CoT-SC, ToT, GoT) share one controller, one model backend, one prompt
+set and one scorer, so a measured difference can be attributed to graph structure alone. The
+sorting score is the paper's error scope $X+Y$, where $X$ counts adjacent inversions and $Y$
+counts digits whose frequency changed; both terms are needed, since $X$ alone scores a one-element
+output as perfect and $Y$ alone scores the unsorted input as perfect. The runs use the authors'
+own published input files byte for byte, which removes ``different random data'' as an
+explanation for any discrepancy. The model is Qwen2.5-7B-Instruct served with vLLM \cite{vllm} on an
+NVIDIA RTX A6000 (48 GB), at temperature 1.0 and a 4k context, with 100 instances per
+configuration. The framework has a deliberately fallible mock backend, which drops, duplicates and
+misorders elements and degrades with input length; it validates control flow and gives exact
+token and vertex counts, but its error values are never quality results.
+
+\subsection{Step entropy and the static pruning protocol}
+
+A reasoning chain $C=(S_1,\dots,S_N)$ is segmented into steps at blank lines. The entropy of
+token $t_{i,j}$ given its context $c_{i,j}$ is
+$H(t_{i,j}\mid c_{i,j}) = -\sum_{w\in\mathcal V} p(w\mid c_{i,j})\log_2 p(w\mid c_{i,j})$, and the
+paper's step entropy is its average over the $M_i$ tokens of the step,
+\begin{equation}
+  H(S_i\mid S_{<i}) = \frac{1}{M_i}\sum_{j=1}^{M_i} H(t_{i,j}\mid c_{i,j}).
+\end{equation}
+The serving engine returns only the top-$k$ log-probabilities at each position, so we compute
+the entropy of the top-20 distribution renormalised to sum to one. This is a lower bound on the
+true entropy and is used only to rank steps within a chain. The static protocol of \cite{entropy} is, for
+each problem: (1) generate a full reasoning chain while recording token log-probabilities;
+(2) segment the reasoning (the text inside \texttt{<think>}\dots\texttt{</think>}) into steps and
+compute $H(S_i)$; (3) replace a fraction $\kappa$ of the steps by the literal marker
+\texttt{[SKIP]}; (4) give the pruned chain back to the model as the beginning of its own answer and
+let it finish; (5) score the answer. Three selection strategies are compared at every $\kappa$:
+\emph{low} (prune the lowest-entropy steps; the paper's method), \emph{high} (prune the
+highest-entropy steps) and \emph{random}. The two controls are not optional: ``removing 80\% of
+the steps barely hurts'' says nothing about entropy unless removing a \emph{different} 80\% hurts.
+
+\subsection{Models, data, scoring and statistics}
+
+The reasoning model is DeepSeek-R1-Distill-Qwen-7B \cite{r1}, the smallest model in Table 1 of \cite{entropy}, served
+with vLLM 0.7.3 (PyTorch 2.5.1, CUDA 12.4) on one RTX A6000. GSM8K \cite{gsm8k} (1{,}319 test problems, from the
+original release) and MATH-500 \cite{math,prm} (500 problems, levels 1--5: 43/90/105/128/134) are used with their
+reference answers. After the audit of section 3.2 the pipeline follows the official implementation
+\cite{official}: its user prompt verbatim, no system prompt, temperature 0.6, top-$p$ 0.95, and free answer
+generation after the pruned chain. The answer scorer extracts the last \verb|\boxed{}| expression
+and normalises LaTeX (fractions, braces, units, assignment prefixes, escaped dollars) before an
+exact or numeric comparison; it has 42 regression cases, including near-misses that must still be
+graded wrong. Every model call is logged per instance (raw output, steps with both entropy scores,
+pruned indices, prefill, latency), so any scorer change is applied by regrading saved outputs.
+
+Because all strategies are evaluated on the same problems, comparisons are paired. We report
+Wilson 95\% intervals for accuracies, exact two-sided McNemar tests on the discordant pairs
+(problems one strategy solves and the other does not), and bootstrap intervals for differences.
+Two further controls are used. \emph{NoThinking} closes the reasoning block before the model has
+written anything (with the sentence ``Okay, I think I have finished thinking.'', taken from a
+commented-out line of the official code, as in the NoThinking baseline of \cite{nothink}) and lets it answer; it measures how much the model can
+solve without its reasoning chain. \emph{Answer-in-think} flags chains whose reasoning already
+contains a statement of the final answer (``Final Answer'', \verb|\boxed{}|, or ``the answer is
+$x$'' with $x$ equal to the chain's answer); for such chains a strategy that keeps that step hands
+the answer back to the model.
+
+% ------------------------------------------------------------------ 3
+\section{Results and Discussion}
+
+\subsection{Graph of Thoughts replication}
+
+\textbf{Structural claims.} Volume (the number of earlier thoughts with a causal path to the
+answer), latency (the number of sequential model calls) and the number of aggregations are
+properties of the graph and cannot depend on model quality, so a deviation would indicate a
+defect. All 22 automated structural checks pass (Table~\ref{tab:got}): GoT reaches volume 20 at
+latency 9 and is the only scheme that aggregates (30 of its thoughts have in-degree greater
+than one). This is the paper's central structural result, high volume at low latency, and it
+reproduces exactly.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+Scheme & Error scope $\downarrow$ & Tokens & Nodes $|V|$ & Volume & Latency & Aggregations\\
+\midrule
+IO (direct)  & 9.83  & 520   & 2  & 1.0  & 1.0 & 0\\
+CoT          & 10.34 & 1{,}169 & 3  & 2.0  & 2.0 & 0\\
+CoT-SC       & 8.17  & 887   & 5  & 2.0  & 2.0 & 0\\
+ToT          & \textbf{7.45} & 2{,}185 & 9  & 5.3  & 5.3 & 0\\
+GoT          & 8.28  & 7{,}910 & 65 & 20.0 & 9.0 & 30\\
+\bottomrule
+\end{tabular}
+\caption{Sorting of 64 digits, Qwen2.5-7B-Instruct, 100 instances, official input files. Every
+figure is a mean over those 100 instances. $|V|$ is the total number of thoughts the run creates;
+\emph{volume} counts only those with a directed path to the final answer, and
+\emph{aggregations} the thoughts with in-degree greater than one. These are the counts this model realised, not the nominal counts of the plan (Table~\ref{tab:nodes}). Parse failures: 0.0\% for
+every scheme.}
+\label{tab:got}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.74\textwidth, height=5.6cm,
+  xmode=log, log basis x=10,
+  xmin=380, xmax=14000, ymin=6.9, ymax=11.0,
+  xtick={500,1000,2000,4000,8000},
+  xticklabels={500,1{,}000,2{,}000,4{,}000,8{,}000},
+  xlabel={mean tokens per instance (log scale)},
+  ylabel={error scope $\downarrow$},
+  tick label style={font=\footnotesize}, label style={font=\footnotesize},
+  ymajorgrids, grid style={draw=black!10},
+  axis line style={draw=black!45}, tick style={draw=black!45},
+  clip=false,
+]
+% dominated schemes
+\addplot[only marks, mark=*, mark size=2.4pt, draw=dimc, fill=dimc]
+  coordinates {(520,9.83) (1169,10.34) (887,8.17)};
+% the two schemes the comparison is about
+\addplot[only marks, mark=*, mark size=3.2pt, draw=lowc, fill=lowc]
+  coordinates {(2185,7.45)};
+\addplot[only marks, mark=*, mark size=3.2pt, draw=highc, fill=highc]
+  coordinates {(7910,8.28)};
+\node[anchor=south, font=\footnotesize, inkm] at (axis cs:520,9.95) {IO};
+\node[anchor=south, font=\footnotesize, inkm] at (axis cs:1169,10.46) {CoT};
+\node[anchor=north, font=\footnotesize, inkm] at (axis cs:887,8.03) {CoT-SC};
+\node[anchor=north, font=\footnotesize\bfseries, lowc] at (axis cs:2185,7.31) {ToT};
+\node[anchor=south, font=\footnotesize\bfseries, highc] at (axis cs:7910,8.42) {GoT};
+\draw[->, >=Stealth, black!40] (axis cs:900,7.35) -- (axis cs:600,7.05);
+\node[anchor=west, font=\scriptsize, black!55] at (axis cs:950,7.3) {better};
+\end{axis}
+\end{tikzpicture}
+\caption{Cost against quality for the five prompting schemes of Table~\ref{tab:got}
+(64-element sorting, Qwen2.5-7B-Instruct, 100 instances). Error scope is lower-is-better, so
+the best schemes sit towards the lower left. ToT (blue) and GoT (orange) are the comparison the
+paper's quality claim concerns; the other three are shown in grey. GoT buys volume 20 at
+latency 9, but on this model it pays $3.6\times$ more tokens than ToT for 11.1\% more error.}
+\label{fig:gotcost}
+\end{figure}
+
+\textbf{How many nodes a run actually builds.} Volume and $|V|$ are different quantities and
+the gap between them is the opening for coarsening. With Qwen2.5-7B-Instruct a GoT run on 64
+elements creates \textbf{65 thoughts}: 1 input, 4 chunks from the split, 12 chunk sorts
+($4\times k{=}3$), 30 aggregations ($2\times k{=}10$ at the first merge level and
+$1\times k{=}10$ at the second), 10 refinements, and 8 copies made by the keep-best operations,
+joined by 94 edges across 15 operations. Only \textbf{20 of those 65} lie on a directed path to
+the final answer, so \textbf{45 thoughts, 69\% of the graph, are generated, scored and
+discarded}. That is the share a contraction operator should be able to reach first, and it is
+why the cost knobs identified above are the aggregation branching factor and the chunk count.
+
+\textbf{But $|V|$ is realised, not guaranteed.} 65 is the size the Graph of Operations
+\emph{specifies}; it is reached only if the parser can read what the model writes. Qwen2.5-7B
+has a 0.0\% parse failure rate here, and accordingly produced exactly 65 thoughts on all 100
+instances, with a standard deviation of 0.00. Two further models were spot-checked on the same
+official inputs to test whether the count is a property of the plan alone
+(Table~\ref{tab:nodes}); it is not. When a model's output cannot be parsed the thoughts are
+marked invalid, the keep-best operations have nothing valid to rank, and the graph degrades
+instead of failing: both models complete the first merge level and then lose the second merge
+entirely, finishing at 55 thoughts with 20 aggregations rather than 65 with 30. TinyLlama lost
+the first merge level as well on one instance, ending with 33 thoughts and no aggregation at
+all --- structurally a tree, which is to say not GoT.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+Model & Instances & Invalid thoughts & $|V|$ & Aggregations\\
+\midrule
+Qwen2.5-7B-Instruct      & 100 & 0\%       & \textbf{65}  & 30\\
+DeepSeek-R1-Distill-7B   & 2   & 51--55\%  & 55           & 20\\
+TinyLlama-1.1B-Chat      & 2   & 45--53\%  & 33, 55       & 0, 20\\
+\bottomrule
+\end{tabular}
+\caption{The realised graph depends on the model. The Graph of Operations specifies 65 thoughts
+and 30 aggregations; only the model with no parse failures builds them. The last two rows are
+two-instance spot checks run for this comparison, not full benchmark runs, and both models are
+used with a prompt set tuned for instruction-following models --- R1-Distill is a reasoning
+model that writes a \texttt{<think>} block the sorting parser was never designed to read, so its
+failure rate is a property of the pairing rather than of the model alone.}
+\label{tab:nodes}
+\end{table}
+
+\noindent This is the same failure mode as the silent collapse described in section 3.2, caught
+here by the invalid-thought guard rather than by inspection. It also sharpens what the
+replication claims: the structural numbers in Table~\ref{tab:got} are the numbers of a graph
+that actually got built, which is a statement about the Qwen run and not about GoT in general.
+
+\textbf{$|V|$ in closed form.} Listing the parts of the graph explains 65 but does not predict
+it. Two sweeps over the parameters of the Graph of Operations do. Writing $m$ for the chunk count
+(\texttt{num\_chunks}) and $k$ for the number of candidates generated per aggregation
+(\texttt{aggregation\_attempts}), the measurements of Table~\ref{tab:nodeform} are fitted exactly
+by
+\begin{equation}
+  \#\text{aggregations} \;=\; k\,(m-1), \qquad |V| \;=\; 16m + 1 \;\; (k=10), \qquad
+  |V| \;=\; 35 + 3k \;\; (m=4).
+\end{equation}
+The first identity is structural: a binary merge tree over $m$ leaves contains exactly $m-1$
+internal merges, and each merge is attempted $k$ times. The headline figure of 30 aggregations is
+therefore $10\times3$, ten candidates at each of three merges, and not a count of operations ---
+the distinction that caused the count to be misreported as 15 in our own earlier notes. Each extra
+candidate per aggregation adds one thought per merge, which is the coefficient 3 in the third
+identity.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{llrrrrr}
+\toprule
+Swept & Value & $|V|$ & Aggregations & Volume & Error scope $\downarrow$ & Tokens\
+\midrule
+chunks $m$ & 2  & 33  & 10 & 9.97  & \textbf{7.30} & 5{,}361\
+           & 4  & 65  & 30 & 19.98 & 8.04 & 7{,}917\
+           & 8  & 129 & 70 & 39.95 & 8.20 & 11{,}088\
+\midrule
+attempts $k$ & 3  & 44 & 9  & 19.98 & 9.04 & 5{,}419\
+             & 5  & 50 & 15 & 19.98 & 8.65 & 6{,}141\
+             & 10 & 65 & 30 & 19.98 & 8.04 & 7{,}917\
+\bottomrule
+\end{tabular}
+\caption{Node and aggregation counts as the Graph of Operations is reparameterised
+(GoT only, 64-element sorting, Qwen2.5-7B-Instruct, 100 instances, parse failures 0.0\%).
+$|V|$ and the aggregation count were \emph{constant across all 100 instances} in every row, so
+these are structural identities rather than averages; only volume, error and tokens vary. The
+default row ($m=4$, $k=10$) is the configuration of Table~\ref{tab:got}.}
+\label{tab:nodeform}
+\end{table}
+
+\noindent Table~\ref{tab:nodeform} also carries a result the rest of the report does not: the
+published setting is not the best one. Halving the chunk count from 4 to 2 lowers error by 9.2\%
+\emph{and} cuts tokens by 32\%, with no trade-off being made in either direction, and the
+resulting error of 7.30 is below the corrected ToT baseline of 7.45 on the same problem. Doubling
+to 8 chunks instead doubles $|V|$ and makes the answer worse. Raising $k$ helps monotonically but
+buys far less per token: $k{=}3\rightarrow10$ removes 11\% of the error for 46\% more tokens,
+where $m{=}4\rightarrow2$ removed 9\% of the error for 32\% \emph{fewer} tokens. Granularity,
+not the number of attempts, is where the slack in this graph lies --- which is direct evidence for
+contraction as the operator of choice, since contraction is precisely the move from many small
+merges to fewer large ones.
+
+\textbf{Quality claim.} The paper reports that GoT improves sorting quality by 62\% over ToT
+while reducing cost by 31\% (on GPT-3.5). With a 7B open model this does not reproduce. GoT is
+15.8\% better than direct prompting, so structure helps, but ToT reaches 11.1\% lower error than
+GoT while consuming 3.6$\times$ fewer tokens. CoT scores below direct prompting, consistent with
+the observation in \cite{cot} that below about 10B parameters chains are fluent but often logically
+invalid. An earlier run showed GoT 17.8\% \emph{ahead} of ToT. That margin came from a defect in
+our own ToT: its evaluator scored only the refined candidates, so it could not reject a
+refinement that made the answer worse and walked downhill at every level. A ToT that cannot
+reject a bad state is not ToT, since its defining component is a state evaluator that prunes bad
+states. Correcting it (ToT error 9.87 $\rightarrow$ 7.45) reversed the headline result. A negative
+result that survives a corrected baseline is stronger evidence than the original confirmation.
+
+\textbf{Where the cost goes.} Per instance, GoT spends 1{,}580 tokens sorting chunks, 2{,}890 on
+the first merge level, 2{,}210 on the second and 1{,}230 on the final refinement, so about 65\% of
+the budget is aggregation: each merge emits a full-length list and there are fifteen
+aggregations per instance. Varying the number of chunks on the mock backend gives exact structural costs: 8 chunks
+use 14{,}384 tokens at volume 39.9, 4 chunks (the paper's setting) 8{,}565 at 19.9, 2 chunks
+5{,}163 at 9.9, and a stripped-down graph 950 tokens at volume 8.0. The mid-term review compared
+the stripped graph's error (10.50) with direct prompting's (9.83) to argue that naive compression
+is worse than no structure. That comparison mixed a mock-backend error with a real-model error and
+is withdrawn; the token and volume figures stand, and the quality cost of uniform pruning remains
+to be measured on the real model.
+
+\subsection{Auditing the entropy pipeline: an answer leak}
+
+Our first entropy experiments (October 2026, 100 problems per dataset) appeared to show that the
+criterion works on long MATH-500 chains (low-entropy pruning at $\kappa=0.5$: 77\% against 76\%
+for the full chain) and inverts on short GSM8K chains (high-entropy pruning 17 points better than
+low at $\kappa=0.5$). Before building on that, the pipeline was audited by printing, for a few
+problems, the raw model output, the extracted steps, and the exact prompt sent back in stage 4.
+
+The audit found a defect that invalidated those results. The chat template of the R1-distilled
+models ends every prompt with \texttt{<|Assistant|><think>}, so the model's output starts
+\emph{inside} the reasoning block and contains a closing \texttt{</think>} but never an opening
+tag. Our extraction routine looked for a complete \texttt{<think>\dots</think>} pair, did not find
+one, and fell back to the whole output. The text after \texttt{</think>}, which is the model's
+written-out solution ending in \texttt{Final answer: \textbackslash boxed\{18\}}, was therefore
+segmented as reasoning steps. Those steps restate an answer the model has already derived, so
+they are the \emph{lowest}-entropy steps in the chain (the answer line ranked 1st of 11 and 1st of
+5 on the two GSM8K problems examined). Low-entropy pruning deleted the answer; high-entropy pruning
+kept it and handed it back to the model. In stage 4 the prompt also contained the reasoning tag
+twice. Figure~\ref{fig:leak} shows one problem.
+
+\begin{figure}[h]
+\centering\footnotesize
+\fbox{\begin{minipage}{0.47\textwidth}
+\textbf{Low-entropy pruning, $\kappa=0.5$} (answer 30, wrong)\\[2pt]
+\texttt{<|Assistant|><think>}\\
+\texttt{<think>}\\
+\texttt{First, I need to determine how many eggs Janet has each day.}\\
+\texttt{She has 16 eggs laid daily by her ducks.}\\
+\texttt{\dots}\\
+\texttt{[SKIP]}\\
+\texttt{</think>}\\
+\texttt{Final answer:}
+\end{minipage}}\hfill
+\fbox{\begin{minipage}{0.47\textwidth}
+\textbf{High-entropy pruning, $\kappa=0.5$} (answer 18, correct)\\[2pt]
+\texttt{<|Assistant|><think>}\\
+\texttt{<think>}\\
+\texttt{[SKIP]}\\
+\texttt{Finally \dots\ 9 eggs x \$2 = \$18.}\\
+\texttt{</think>}\\
+\texttt{\dots\ Step 4: \dots\ = \$18/day}\\
+\texttt{\textbf{Final answer: \textbackslash boxed\{18\}}}\\
+\texttt{</think>  Final answer:}
+\end{minipage}}
+\caption{Stage-4 prompts for the same GSM8K problem (abridged; tags shown in ASCII). Because the
+post-reasoning recap was treated as reasoning, high-entropy pruning kept the line stating the
+answer and passed it back to the model.}
+\label{fig:leak}
+\end{figure}
+
+The fix takes as reasoning only the text before the first \texttt{</think>}, and avoids opening a
+second reasoning block when the template has already opened one. Regression tests pin both
+behaviours. All earlier R1 entropy results, including the apparent inversion on GSM8K, measured
+this leak rather than entropy, and are withdrawn. The same audit found five smaller problems,
+each now fixed or controlled:
+\begin{itemize}
+  \item \textbf{System prompt.} Every call carried a GoT system prompt (``Do not add explanations
+        unless explicitly asked''), which discourages exactly the reasoning being measured; the
+        model's authors advise no system prompt. Removed.
+  \item \textbf{Prompt format.} Our prompt asked for ``each step on its own line \dots\ Final
+        answer:''. With it, R1 kept only a few sentences inside the reasoning block and wrote the
+        real working afterwards, so pruning acted on a short preamble (210--592 characters in 3 of
+        4 problems). Replaced by the official prompt, after which MATH-500 chains average
+        3{,}228 tokens (paper: 3{,}704).
+  \item \textbf{Token budget.} 4{,}096 tokens truncated long chains; raised to 16{,}384.
+  \item \textbf{No-reasoning control.} Asking R1 for ``no reasoning'' within 96 tokens cut it off
+        mid-thought (0 of 4 correct), measuring truncation. Replaced by NoThinking.
+  \item \textbf{Scorer.} The scorer stripped a plain \verb|$| but not the LaTeX escape \verb|\$|,
+        so \verb|\$460| did not match 460. Regrading the GSM8K pilot moved the full-chain baseline
+        from 70\% to 78\%, essentially the paper's 78.5\%. A separate known false positive (a
+        comma-separated tuple \verb|1,2| matches \verb|12|) is recorded as an expected-failure
+        test.
+\end{itemize}
+
+\subsection{Comparison with the official implementation}
+
+The authors' code \cite{official} was read in full (it was not run). It agrees with the paper on the overall
+protocol, but several implementation details differ from the paper's description and from ours
+(Table~\ref{tab:official}). Two matter for interpretation. First, the code does not compute the
+entropy of the distribution in the paper's equation; it computes $-p\ln p$ of the sampled token
+alone, and the requested top-5 alternatives are unused. We log both quantities for every step; on
+our chains they rank steps almost identically (median Spearman correlation 0.98, and 96\% of the
+steps selected for pruning at $\kappa=0.5$ coincide), so this choice does not affect our
+conclusions. Second, the released code implements only low-entropy masking: a random variant is
+commented out and no high-entropy variant exists, so the controls that make the result
+interpretable had to be added by us.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.6cm}LL}
+\toprule
+Aspect & Official implementation \cite{official} & This work\\
+\midrule
+Token score & $-p\ln p$ of the sampled token only & top-20 distribution entropy (paper's formula); both logged\\
+Step split & on a token exactly equal to the blank-line token; duplicate step texts collapse & character-level split on blank lines\\
+Pruned steps & $\lfloor\kappa N\rfloor$, each replaced by \texttt{[SKIP]} without separator & $\mathrm{round}(\kappa N)$; consecutive markers merged into one\\
+Controls & low only (random commented out) & low, high, random, NoThinking\\
+Budget & 32{,}768 tokens; chains without \texttt{</think>} raise an error and are silently dropped & 16{,}384 tokens; truncated chains kept and reported separately\\
+Grading & \texttt{math\_verify} and the Hendrycks MATH equivalence & own LaTeX-aware scorer with regression tests\\
+State & vLLM 0.8.5; one script contains a syntax error; no GSM8K or MATH-500 driver & vLLM 0.7.3; tested pipeline\\
+\bottomrule
+\end{tabularx}
+\caption{Implementation differences between the authors' code (commit 48cbfcf) and this work.}
+\label{tab:official}
+\end{table}
+
+\subsection{Pilot on the first 50 problems}
+
+A pilot on the first 50 problems of each dataset (regraded with the corrected scorer) showed no
+difference between strategies (Table~\ref{tab:pilot}; all paired tests $p\ge0.125$). It also showed
+why. NoThinking matches or beats the full chain (84\% vs 78\% on GSM8K, 82\% vs 86\% on MATH-500),
+because after the reasoning block R1 writes a complete worked solution of 300--500 tokens; it
+re-solves the problem in its answer. Only 3 of 50 problems per dataset were solved with reasoning
+and missed without it, and every strategy solved nearly all of those. On these problems the
+pruned reasoning barely matters, so the pilot cannot test the claim in either direction.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccccccc}
+\toprule
+& & & \multicolumn{3}{c}{$\kappa=0.5$} & \multicolumn{3}{c}{$\kappa=0.8$}\\
+\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+Dataset & Full & NoThinking & low & high & random & low & high & random\\
+\midrule
+GSM8K    & 78 & 84 & 78 & 82 & 80 & 84 & 84 & 82\\
+MATH-500 & 86 & 82 & 82 & 86 & 88 & 82 & 86 & 86\\
+\bottomrule
+\end{tabular}
+\caption{Pilot accuracy (\%) on the first 50 problems. GSM8K chains: 482 tokens and 4.7 steps on
+average; MATH-500: 3{,}228 tokens, 81 steps, 25 of 50 chains state the answer inside the reasoning.}
+\label{tab:pilot}
+\end{table}
+
+\subsection{Main experiment: hard MATH-500 problems}
+
+To obtain problems on which reasoning matters, all 262 MATH-500 problems of levels 4 and 5 were
+used. Chains average 4{,}197 tokens (median 2{,}838, 90th percentile 10{,}381) and 115 steps;
+15 reached the token limit, and 161 of 262 (61\%) state the answer inside the reasoning. Two
+answering modes were run on \emph{identical} stage-1 chains. \textbf{Mode A} is the paper's
+protocol: the model answers freely after the pruned chain. \textbf{Mode B} is an ablation: the
+model must give its final answer immediately (256 tokens) after the pruned chain, so it cannot
+re-derive it; its accuracy then depends on what the pruned chain still contains. Results are in
+Table~\ref{tab:main} and Figure~\ref{fig:main}.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccccccccc}
+\toprule
+& & & \multicolumn{3}{c}{$\kappa=0.5$} & \multicolumn{3}{c}{$\kappa=0.8$}\\
+\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+Setting & Full & NoThink & low & high & random & low & high & random\\
+\midrule
+A: free answer ($n=262$)        & 213 & 171 & 213 & 219 & 208 & 205 & 196 & 212\\
+B: forced answer ($n=262$)      & 213 & 31  & 178 & 191 & 179 & 137 & 145 & 149\\
+B, leak-free chains ($n=101$)   & 71  & 15  & 41  & 51  & 42  & \textbf{22} & \textbf{39} & 29\\
+\midrule
+Answer step kept (of 161)       & -- & -- & 63 & 129 & 90 & 28 & 65 & 45\\
+Reasoning tokens removed (\%)   & -- & -- & 53 & 46 & 50 & 86 & 81 & 80\\
+\bottomrule
+\end{tabular}
+\caption{Problems solved out of $n$, DeepSeek-R1-Distill-Qwen-7B, MATH-500 levels 4--5. ``Leak-free''
+chains do not state the answer inside the reasoning. ``Answer step kept'' counts chains in which a
+pruning strategy left that statement in place.}
+\label{tab:main}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[
+  group style={group size=3 by 1, horizontal sep=0.45cm, y descriptions at=edge left},
+  width=0.355\textwidth, height=5.0cm,
+  ybar=0.6pt, bar width=7pt,
+  ymin=0, ymax=100, xmin=0.45, xmax=2.55,
+  xtick={1,2}, xticklabels={$\kappa=0.5$,$\kappa=0.8$},
+  ylabel={accuracy (\%)},
+  tick label style={font=\footnotesize}, label style={font=\footnotesize},
+  title style={font=\footnotesize\bfseries},
+  ymajorgrids, grid style={draw=black!10},
+  axis line style={draw=black!45}, tick style={draw=black!45},
+  enlarge x limits=false,
+]
+\nextgroupplot[title={A: free answer, $n=262$}]
+\addplot[draw=none, fill=lowc]   coordinates {(1,81.3) (2,78.2)};
+\addplot[draw=none, fill=highc]  coordinates {(1,83.6) (2,74.8)};
+\addplot[draw=none, fill=randc]  coordinates {(1,79.4) (2,80.9)};
+\draw[densely dashed, black!70] (axis cs:0.45,81.3) -- (axis cs:2.55,81.3);
+\draw[dotted, thick, black!70]  (axis cs:0.45,65.3) -- (axis cs:2.55,65.3);
+\nextgroupplot[title={B: forced answer, $n=262$},
+  legend style={font=\footnotesize, at={(0.5,-0.2)}, anchor=north, draw=none, fill=none,
+                legend columns=5, /tikz/every even column/.append style={column sep=6pt}},
+  legend cell align=left]
+\addplot[draw=none, fill=lowc]   coordinates {(1,67.9) (2,52.3)};
+\addplot[draw=none, fill=highc]  coordinates {(1,72.9) (2,55.3)};
+\addplot[draw=none, fill=randc]  coordinates {(1,68.3) (2,56.9)};
+\draw[densely dashed, black!70] (axis cs:0.45,81.3) -- (axis cs:2.55,81.3);
+\draw[dotted, thick, black!70]  (axis cs:0.45,11.8) -- (axis cs:2.55,11.8);
+\addlegendimage{densely dashed, black!70}
+\addlegendimage{dotted, thick, black!70}
+\legend{low entropy, high entropy, random, full chain, NoThinking}
+\nextgroupplot[title={B, leak-free chains, $n=101$}]
+\addplot[draw=none, fill=lowc]   coordinates {(1,40.6) (2,21.8)};
+\addplot[draw=none, fill=highc]  coordinates {(1,50.5) (2,38.6)};
+\addplot[draw=none, fill=randc]  coordinates {(1,41.6) (2,28.7)};
+\draw[densely dashed, black!70] (axis cs:0.45,70.3) -- (axis cs:2.55,70.3);
+\draw[dotted, thick, black!70]  (axis cs:0.45,14.9) -- (axis cs:2.55,14.9);
+\end{groupplot}
+\end{tikzpicture}
+\caption{Accuracy after pruning a fraction $\kappa$ of the reasoning steps, by strategy. Dashed:
+the full, unpruned chain; dotted: NoThinking. Exact counts are in Table~\ref{tab:main}.}
+\label{fig:main}
+\end{figure}
+
+\textbf{Mode A reproduces the paper's headline but not its explanation.} Low-entropy pruning
+keeps accuracy: at $\kappa=0.5$ it solves 213 problems, exactly as many as the full chain, and at
+$\kappa=0.8$ it solves 205 ($-3$ points, not significant: 11 vs 19 discordant, $p=0.20$) while
+removing 86\% of the reasoning tokens. Table 1 of \cite{entropy} reports the same accuracy pattern for
+this model at $\kappa=0.8$ (MATH-500: 88.17\% before and after pruning; GSM8K: 78.54\% to 80.82\%),
+but with far less text removed (Table~\ref{tab:paper}, item E9). But high-entropy
+and random pruning do equally well (219 and 208 at $\kappa=0.5$; 196 and 212 at $\kappa=0.8$), and
+no paired comparison between strategies is significant ($p\ge0.23$ on all problems, $p\ge0.09$ on
+leak-free chains). NoThinking still solves 65\%, so most of the robustness comes from the model
+re-solving the problem in its answer, not from entropy choosing the right steps to keep.
+
+\textbf{Mode B isolates what the pruned chain carries, and the ordering reverses.} Without the
+chance to re-derive the answer, NoThinking drops to 12\%, and every strategy loses accuracy as
+$\kappa$ grows: the reasoning now matters. Low-entropy pruning is never the best strategy. On all
+262 problems it is significantly worse than high-entropy pruning at $\kappa=0.5$ (178 vs 191;
+discordant 9 vs 22, $p=0.029$). Because low-entropy pruning removes in-reasoning answer statements
+far more often than the other strategies (it keeps them in 28 of 161 chains at $\kappa=0.8$, high
+in 65), part of that gap could be the leak. On the 101 leak-free chains, where no strategy can
+hand back an answer, the gap is larger: at $\kappa=0.8$ low-entropy pruning solves 22, high 39 and
+random 29 (low vs high: discordant 4 vs 21, exact McNemar $p=0.0009$, which survives a Bonferroni
+correction over the eight comparisons made). Restricted to the 186 problems that need their
+reasoning in mode B (solved with the full chain, missed by NoThinking), low-entropy pruning is
+again below high-entropy pruning at both ratios (153 vs 164 at $\kappa=0.5$; 115 vs 121 at
+$\kappa=0.8$) and is the lowest of the three at $\kappa=0.8$.
+
+\textbf{Interpretation.} A plausible explanation, which we have not yet quantified, is that
+low-entropy steps are confident derivations (algebra or arithmetic whose next token is nearly
+determined), while high-entropy steps are more often exploration (``Wait, maybe \dots'').
+Deleting confident derivations would remove results that later steps depend on, and deleting
+exploration would remove branches that were abandoned anyway. Either way, the measured ordering is
+the opposite of the mechanism proposed in \cite{entropy}. Classifying a sample of pruned steps by
+hand is part of the next work package. The observation also matters for
+our graph setting, where a vertex is a short, dense, mostly deterministic intermediate result: on
+the evidence above, entropy would mark exactly those vertices as removable.
+
+\subsection{Reasoning effort and graph growth (\texttt{gpt-oss-20b})}
+
+The experiments above prune a chain the model happens to produce. A separate question, and the
+one that matters for coarsening, is how much structure the model produces in the first place and
+whether that is controllable. OpenAI's \texttt{gpt-oss} models expose three reasoning levels
+(low, medium, high) through a line in the system prompt, and the model card reports that raising
+the level lengthens the chain of thought and that accuracy scales smoothly with it
+\cite{gptoss}. If both halves hold, higher effort would supply more intermediate states and
+therefore more opportunity for contraction, and the effort setting would be a free knob for
+generating coarsening training data at several graph sizes.
+
+The same 100 MATH-500 problems (seed 42) were run through five configurations:
+\texttt{gpt-oss-20b} at each of the three levels, and the two DeepSeek-R1-Distill models at
+their own recommended setting, all with a 32{,}768-token cap, no tool use, and the same answer
+extraction. Results are in Table~\ref{tab:e8a}.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{llcccccccc}
+\toprule
+& & & \multicolumn{3}{c}{Reasoning tokens} & \multicolumn{2}{c}{Steps} & & \\
+\cmidrule(lr){4-6}\cmidrule(lr){7-8}
+Model & Effort & Solved & mean & median & p90 & mean & median & Tok./step & Time\\
+\midrule
+\texttt{gpt-oss-20b} & low    & 85          & 299     & 164     & 854      & 2.5  & 1  & 120 & 0.9\\
+\texttt{gpt-oss-20b} & medium & \textbf{94} & 1{,}221 & 517     & 2{,}207  & 20.7 & 8  & 59  & 4.6\\
+\texttt{gpt-oss-20b} & high   & 90          & 4{,}997 & 1{,}661 & 15{,}910 & 78.5 & 27 & 64  & 15.8\\
+\midrule
+R1-Distill-14B & default & 85 & 2{,}016 & 342 & 5{,}799 & 63.6 & 6  & 32 & 26.6\\
+R1-Distill-7B  & default & 88 & 2{,}979 & 895 & 9{,}200 & 96.9 & 13 & 31 & 17.9\\
+\bottomrule
+\end{tabular}
+\caption{Native reasoning length on 100 MATH-500 problems, seed 42, 32{,}768-token cap. Means
+are over those 100 problems, one sample each. ``Solved'' is problems correct out of 100;
+``Tok./step'' is mean reasoning tokens divided by mean steps;
+``Time'' is total generation minutes on one card. Truncation at the cap was 2, 1 and 5\% for
+low, medium and high, and 0 and 1\% for the 14B and 7B models.}
+\label{tab:e8a}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.74\textwidth, height=5.6cm,
+  xmode=log, log basis x=10,
+  xmin=215, xmax=8000, ymin=82.2, ymax=96.4,
+  xtick={300,600,1200,2500,5000},
+  xticklabels={300,600,1{,}200,2{,}500,5{,}000},
+  xlabel={mean reasoning tokens per problem (log scale)},
+  ylabel={problems solved (of 100)},
+  tick label style={font=\footnotesize}, label style={font=\footnotesize},
+  ymajorgrids, grid style={draw=black!10},
+  axis line style={draw=black!45}, tick style={draw=black!45},
+  legend style={font=\footnotesize, at={(0.5,-0.26)}, anchor=north,
+                draw=none, fill=none, legend columns=2,
+                /tikz/every even column/.append style={column sep=10pt}},
+  legend cell align=left,
+  clip=false,
+]
+\addplot[mark=*, mark size=3.0pt, draw=lowc, fill=lowc, line width=1.1pt]
+  coordinates {(299,85) (1221,94) (4997,90)};
+\addlegendentry{\texttt{gpt-oss-20b}, effort sweep}
+\addplot[only marks, mark=square*, mark size=2.7pt, draw=highc, fill=highc]
+  coordinates {(2016,85) (2979,88)};
+\addlegendentry{DeepSeek-R1-Distill (own setting)}
+\node[anchor=south, font=\footnotesize, lowc] at (axis cs:299,85.6) {low};
+\node[anchor=south, font=\footnotesize\bfseries, lowc] at (axis cs:1221,94.6) {medium};
+\node[anchor=south, font=\footnotesize, lowc] at (axis cs:4997,90.6) {high};
+\node[anchor=north, font=\footnotesize, highc] at (axis cs:2016,84.4) {14B};
+\node[anchor=north, font=\footnotesize, highc] at (axis cs:2979,87.4) {7B};
+\end{axis}
+\end{tikzpicture}
+\caption{Accuracy against reasoning cost for the runs of Table~\ref{tab:e8a} (100 MATH-500
+problems, seed 42). The three \texttt{gpt-oss-20b} points differ only in the reasoning level
+named in the system prompt and are joined to show the sweep; accuracy rises from low to medium
+and then falls, so the curve bends back rather than continuing up. The two DeepSeek points use a
+different sampling configuration and engine version and are not controlled against the sweep
+(section 3.6).}
+\label{fig:e8a}
+\end{figure}
+
+\noindent\textbf{Length is controllable; accuracy is not monotone in it.} Going from low to high
+multiplies mean reasoning tokens by $16.7$ and mean steps by $31$, so the first half of the
+card's claim reproduces plainly. The second half does not: accuracy peaks at \emph{medium} (94)
+and falls at high (90), while high spends $4.1\times$ the reasoning tokens and $3.4\times$ the
+wall-clock of medium. On this sample the extra effort is not merely wasted but mildly harmful.
+The gap is four problems in a hundred from a single seed, so it is suggestive rather than
+established; the same four problems would reverse it, and a seeded repeat is listed in
+section 5. What can be asserted is the weaker and more useful statement: there is no accuracy
+reason to run this model at high effort on MATH-500, and the cheap setting is not the worst one.
+
+\noindent\textbf{Effort buys more states, not longer ones.} Mean tokens per step fall sharply
+from low to medium (120 to 59) and then stay flat into high (64); the ratio of medians behaves
+the same way (164, 69, 62). Almost all of the growth from medium to high is therefore in the
+\emph{number} of steps, which rises $3.8\times$ at an essentially constant step length of about
+60 tokens. This is the result that bears on the contribution of this project, because
+contraction acts on the count of distinct states rather than on their length: the configuration
+that burns the most tokens also offers the most vertices to merge, and does so without making
+each vertex harder to summarise. R1-Distill-7B is the extreme of the same pattern, with 96.9
+steps of 31 tokens each.
+
+\noindent\textbf{The two families are not controlled against each other.} Each was run as its
+own authors recommend --- \texttt{gpt-oss} at $T=1.0$, $\text{top-}p=1.0$ on vLLM
+0.11.0, DeepSeek at $T=0.6$, $\text{top-}p=0.95$ on vLLM 0.7.3. That is the right
+choice for reading each model at its best, but it means the lower block of
+Table~\ref{tab:e8a} cannot be read as a like-for-like comparison with the upper block. The
+three effort rows \emph{are} mutually controlled, differing only in the system-prompt line, and
+every claim above rests on those.
+
+\subsection{Selecting among samples: accuracy against inference cost}
+
+The coarsening question so far has been which parts of one reasoning trace to keep. A parallel
+line of work asks which of several complete samples to keep, and it is evaluated on exactly the
+axes this project cares about: accuracy against generated tokens. \cite{thinkdeep} proposes
+\emph{Think@n}. Each of $n$ samples is scored by its \emph{deep-thinking ratio} (DTR), the
+fraction of generated tokens whose intermediate-layer predictions only converge to the
+final-layer distribution in the deeper layers, measured with a logit-lens projection and a
+Jensen--Shannon divergence; the top $\eta$ fraction by DTR is kept and majority-voted. Because
+the ranking is computed from a 50-token prefix, the discarded samples need never be generated in
+full, so the method is cheaper than voting over all $n$. The paper reports that Think@n matches
+or exceeds self-consistency at roughly half the inference cost, and that Self-Certainty@n, the
+strongest prior ranking signal, is ``notably less efficient''.
+
+This matters here for two reasons. It is an independent test of the premise behind coarsening,
+that a cheap signal computed early can predict which generated material is worth paying for;
+and it is measured on the cost-quality plane on which the coarsening operator will have to be
+judged. We therefore reproduced the comparison with \texttt{gpt-oss-20b} at medium effort on
+AIME 2024, AIME 2025 and HMMT 2025 (90 problems), drawing a pool of 64 samples per problem
+(5{,}760 samples, 66.4M generated tokens, about 13.6 GPU-hours) and resampling $n=48$ with
+$\eta=0.5$ over 10 trials. Results are in Table~\ref{tab:bon} and Figure~\ref{fig:bon}.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccl}
+\toprule
+Method & Accuracy (\%) & Cost (k tokens/problem) & Selection rule\\
+\midrule
+Cons@48            & 83.1 $\pm$ 0.7 & 552.8 & majority vote over all $n$\\
+Mean@48            & 64.9 $\pm$ 0.3 & 552.8 & expected accuracy of one sample\\
+Long@48            & 80.6 $\pm$ 1.6 & 552.8 & vote over the longest 50\%\\
+Short@48           & 79.0 $\pm$ 1.3 & 450.4 & vote over the shortest 50\%\\
+Self-Certainty@48  & 80.7 $\pm$ 1.2 & 279.4 & vote over the top 50\% by self-certainty\\
+\textbf{Think@48}  & \textbf{82.3 $\pm$ 0.9} & \textbf{274.5} & vote over the top 50\% by DTR\\
+\bottomrule
+\end{tabular}
+\caption{Best-of-$n$ selection with \texttt{gpt-oss-20b} (medium effort) on AIME 2024, AIME 2025
+and HMMT 2025, 30 problems each. $n=48$ resampled from a pool of 64, $\eta=0.5$, 10 trials;
+$\pm$ is one standard deviation \emph{across trials}, which measures resampling noise only and
+not problem-level uncertainty. Cost is total generated tokens, averaged over the 90
+problems and then over the 10 trials, and includes the 50-token ranking prefixes paid for
+discarded samples.}
+\label{tab:bon}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.74\textwidth, height=6.0cm,
+  xmin=235, xmax=625, ymin=77.2, ymax=85.4,
+  xtick={250,300,350,400,450,500,550,600},
+  xlabel={inference cost (thousand generated tokens per problem)},
+  ylabel={accuracy (\%)},
+  tick label style={font=\footnotesize}, label style={font=\footnotesize},
+  ymajorgrids, grid style={draw=black!10},
+  axis line style={draw=black!45}, tick style={draw=black!45},
+  error bars/error bar style={black!45, line width=0.6pt},
+  legend style={font=\footnotesize, at={(0.5,-0.24)}, anchor=north,
+                draw=none, fill=none, legend columns=3,
+                /tikz/every even column/.append style={column sep=10pt}},
+  legend cell align=left,
+  clip=false,
+]
+% reference line at the self-consistency accuracy
+\draw[densely dotted, black!45] (axis cs:235,83.1) -- (axis cs:625,83.1);
+% One \addplot per method so that every marker has a legend entry.
+\addplot[only marks, mark=pentagon*, mark size=3.6pt, draw=lowc, fill=lowc,
+         error bars/y dir=both, error bars/y explicit]
+  coordinates {(274.5,82.3) +- (0,0.9)};
+\addlegendentry{Think@48 (DTR)}
+\addplot[only marks, mark=*, mark size=3.0pt, draw=highc, fill=highc,
+         error bars/y dir=both, error bars/y explicit]
+  coordinates {(552.8,83.1) +- (0,0.7)};
+\addlegendentry{Cons@48 (self-consistency)}
+\addplot[only marks, mark=diamond*, mark size=3.4pt, draw=randc, fill=randc,
+         error bars/y dir=both, error bars/y explicit]
+  coordinates {(279.4,80.7) +- (0,1.2)};
+\addlegendentry{Self-Certainty@48}
+\addplot[only marks, mark=triangle*, mark size=3.0pt, draw=dimc, fill=dimc,
+         error bars/y dir=both, error bars/y explicit]
+  coordinates {(552.8,80.6) +- (0,1.6)};
+\addlegendentry{Long@48}
+\addplot[only marks, mark=triangle*, mark size=3.0pt, draw=dimc, fill=dimc,
+         mark options={rotate=180}, error bars/y dir=both, error bars/y explicit]
+  coordinates {(450.4,79.0) +- (0,1.3)};
+\addlegendentry{Short@48}
+\node[anchor=south, font=\footnotesize\bfseries, lowc]  at (axis cs:274.5,83.45) {Think@48};
+\node[anchor=west, font=\footnotesize, randc]           at (axis cs:291,80.7) {Self-Certainty@48};
+\node[anchor=south, font=\footnotesize\bfseries, highc] at (axis cs:552.8,84.1) {Cons@48};
+\node[anchor=north, font=\footnotesize, inkm]           at (axis cs:552.8,78.85) {Long@48};
+\node[anchor=west, font=\footnotesize, inkm]            at (axis cs:462,79.0) {Short@48};
+\draw[->, >=Stealth, black!40] (axis cs:330,84.6) -- (axis cs:272,85.1);
+\node[anchor=west, font=\scriptsize, black!55] at (axis cs:335,84.55) {better};
+\end{axis}
+\end{tikzpicture}
+\caption{Accuracy against inference cost for best-of-$n$ selection, after Figure 5 of
+\cite{thinkdeep}. Each method has its own marker, keyed in the legend; blue, orange and green
+mark the three methods the comparison is about and grey the two length-ranked baselines. Bars are
+one standard deviation across 10 resampling trials; the dotted line marks the Cons@48 accuracy. Upper left is better, and Think@48 and Cons@48 are the two
+non-dominated points. Mean@48 (64.9\%, 552.8k tokens), the expected accuracy of a single sample with no
+selection, is off the scale below. Think@48 and Cons@48 form the frontier: Think@48 reaches
+within 0.8 points of Cons@48 for half the tokens, and beats Self-Certainty@48 by 1.6 points at
+the same cost.}
+\label{fig:bon}
+\end{figure}
+
+\textbf{The efficiency claim replicates; the ``exceeds'' half does not, at this scale.} Think@48
+and Cons@48 are the only non-dominated points. Think@48 costs 274.5k tokens per problem against
+552.8k for Cons@48, a factor of $2.01$, which is the paper's ``approximately half''. Its accuracy
+is 82.3\% against 83.1\%, so it does not exceed self-consistency here; the gap of 0.8 points is
+0.7 problems out of 90 and is not a difference this experiment can resolve. The honest statement
+is that Think@48 is indistinguishable from Cons@48 on these benchmarks at half the cost, which is
+the weaker form of the paper's claim. The comparison that does come out cleanly is against the
+prior signal: at essentially identical cost (274.5k against 279.4k) Think@48 scores 1.6 points
+above Self-Certainty@48, and above it on all three benchmarks individually (89.7 vs 87.3, 91.0 vs
+89.7, 66.3 vs 65.0). Ranking by depth of computation beats ranking by output confidence.
+
+\textbf{Length is not a usable selection signal.} Long@48 (80.6\%) and Short@48 (79.0\%) both sit
+below Cons@48 while Short@48 saves only 19\% of the tokens. This is the same conclusion the
+entropy experiment reached from the other direction: a surface statistic of the generated text,
+whether its length or the model's token-level uncertainty, does not identify which reasoning is
+load-bearing. Both signals that did work in this report, DTR here and ablation-measured
+contribution in the plan of section 5, are computed from the model's internal state or from the
+effect of removal, not from the text.
+
+\textbf{Caveats.} We ran one model at one effort level on three competition-mathematics
+benchmarks; the paper also reports GPQA-Diamond and a 120B model, and our absolute costs are
+therefore not comparable with its tables. The $\pm$ values are resampling noise across trials
+from one fixed pool of samples, not problem-level uncertainty, and with 90 problems the
+resolution of this experiment is about one problem, or 1.1 accuracy points. DTR was computed with
+the paper's stated defaults ($g=0.5$, $\rho=0.85$, deep layers from 21 of 24, 50-token prefix).
+
+\subsection{Why our results differ from the papers}
+
+Table~\ref{tab:paper} sets the exact numbers of \cite{entropy} beside ours. Every difference in
+setup between our work and the two papers, and the \texttt{gpt-oss} model card, is then
+listed with its reason and its expected effect, so that each discrepancy can be traced.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.4cm}LL}
+\toprule
+Quantity (DeepSeek-R1-Distill-Qwen-7B) & Paper \cite{entropy} & This work\\
+\midrule
+GSM8K, full chain & 78.54\% & 78\% (39/50, first 50)\\
+GSM8K, low-entropy pruning, $\kappa=0.8$ & 80.82\% & 84\% (42/50)\\
+GSM8K, reasoning tokens removed, $\kappa=0.8$ & \textbf{1.3\%} & \textbf{80\%}\\
+MATH-500, full chain & 88.17\% & 86\% (first 50); 81.3\% (levels 4--5, 213/262)\\
+MATH-500, low-entropy pruning, $\kappa=0.8$ & 88.17\% & 82\% (first 50); 78.2\% (205/262)\\
+MATH-500, reasoning tokens removed, $\kappa=0.8$ & \textbf{29.7\%} & \textbf{85--86\%}\\
+High-entropy pruning & ``degrades immediately'' (Figure 1, DeepScaleR, no numbers) & $\kappa=0.8$: 84\% GSM8K; 74.8\% MATH L4--5 (n.s.\ vs low)\\
+Random pruning & ``begins to decline at 40\%'' (Figure 1, DeepScaleR) & $\kappa=0.8$: 82\% GSM8K; 80.9\% MATH L4--5 (best of three)\\
+Full-chain length & 298.33 / 3{,}703.83 thinking tokens & 482 / 3{,}228 generated tokens (incl.\ answer)\\
+\bottomrule
+\end{tabularx}
+\caption{Reported versus measured results for the static pruning experiment. GSM8K and MATH-500
+values of the paper are from its Table 1; ours are regraded with the corrected scorer.}
+\label{tab:paper}
+\end{table}
+
+\noindent\textbf{Graph of Thoughts \cite{got}.}
+\begin{enumerate}[label=G\arabic*.,leftmargin=2.2em]
+  \item \textit{Model: Qwen2.5-7B-Instruct instead of GPT-3.5.} GPT-3.5 is closed and deprecated,
+        so its numbers cannot be reproduced by anyone, including the authors. We replicate the
+        claims, which are relative, not the digits. Effect: absolute errors are higher, and
+        plausibly a 7B model fails more often at the long merges GoT depends on, which would
+        penalise GoT more than ToT. Whether the quality gap closes with scale is open.
+  \item \textit{ToT evaluator can reject a worsening refinement.} The incumbent is scored with its
+        candidates at every level. Reason: an evaluator that cannot prune bad states is not ToT,
+        and the uncorrected version inflated GoT's margin by 18 points. Effect: ToT becomes the
+        strongest baseline; this is the largest single cause of the difference from the paper.
+  \item \textit{Exact scorer.} Sorting admits an exact score, so ToT's evaluator is never wrong;
+        in the paper's general setting the evaluator is often another model call. Effect: favours
+        ToT, and is a property of the task, which we keep for comparability.
+  \item \textit{Monotone final refinement in GoT.} The incumbent is scored with the ten
+        refinement candidates, so the pass can never return something worse than its input.
+        Reason: the reference ranks only candidates. Effect: slightly favours GoT; applied
+        equally to ToT for fairness.
+  \item \textit{Refinement as a new vertex, not a self-loop.} A literal self-loop would make the
+        graph cyclic and destroy topological order and the volume computation. Effect: none on
+        quality; bookkeeping differs, and the audit trail of the original thought is kept.
+  \item \textit{CoT has no selection step.} A chain has no selection mechanism by definition;
+        adding one would make it CoT-SC. Effect: CoT stays below direct prompting, which we report
+        as a finding about small models rather than hide.
+  \item \textit{CoT-SC selects by score, not by majority vote.} For 64-element lists no two
+        samples coincide, so a modal vote is undefined. Effect: minor.
+  \item \textit{Terser prompts.} A 7B model pads with prose and breaks parsing when given the
+        long GPT-3.5 prompts. Effect: parse failures are 0\%, so the comparison is not distorted
+        by formatting.
+  \item \textit{Batched chunk sorting.} The four chunk sorts run as one batched call instead of
+        four serial ones; the graph and thoughts are identical, only GPU time changes.
+\end{enumerate}
+
+\noindent\textbf{Step-entropy compression \cite{entropy}.}
+\begin{enumerate}[label=E\arabic*.,leftmargin=2.2em]
+  \item \textit{Entropy from the top-20 tokens, renormalised.} The serving engine does not expose
+        the full distribution. Effect: a lower bound on the paper's quantity, used only for
+        ranking; the official code's $-p\ln p$ score ranks steps almost identically on our data,
+        so this does not drive the results.
+  \item \textit{Token budget 16{,}384 instead of 32{,}768.} Chosen for GPU time on a shared card.
+        Effect: 15 of 262 hard chains are truncated; unlike the official code we keep them (it
+        drops them silently, which counts only chains that finished and can raise accuracy).
+  \item \textit{Subsets, not full benchmarks.} The pilot uses the first 50 problems; the main
+        experiment the 262 level-4/5 MATH-500 problems, chosen because easier problems leave no
+        headroom. Effect: our baseline (81\%) is lower than the paper's full-set 88.2\% because the
+        problems are harder; GSM8K was not run at scale.
+  \item \textit{Our own scorer.} The paper uses \texttt{math\_verify}; ours is a tested LaTeX-aware
+        scorer. Effect: small; our corrected GSM8K baseline (78\%) matches the paper's 78.5\%.
+  \item \textit{Consecutive \texttt{[SKIP]} markers merged, $\mathrm{round}$ instead of floor.}
+        Keeps the token saving large and the pruned fraction closer to $\kappa$. Effect: small and
+        identical for all three strategies.
+  \item \textit{Added controls: high, random, NoThinking, answer-in-think.} The released code runs
+        only low-entropy masking; all four controls were added by us. Reason: without them the result cannot be attributed to entropy. Effect: they are
+        what reveal that, in mode A, the answer section and not the criterion explains the
+        robustness.
+  \item \textit{Mode B (forced answer).} Not part of the paper; an ablation reported separately.
+        Reason: it is the only way to measure what the pruned chain itself still contains. Effect:
+        this is where the ordering reverses.
+  \item \textit{Single model and one sample per problem.} Compute limits. Effect: the main
+        result rests on one model and one sampling of chains; it is significant on that sample
+        but must be replicated (section 5).
+  \item \textit{How much text $\kappa=0.8$ removes.} This is the largest numerical discrepancy
+        and is not yet explained. In the paper, pruning 80\% of the steps removes only 1.3\% of the
+        reasoning tokens on GSM8K and 29.7\% on MATH-500; in ours it removes 80\% and 85--86\%. On
+        GSM8K the paper's +2.3-point gain therefore comes with almost no compression. Three details
+        of the official code each shrink the removed fraction: it prunes $\lfloor\kappa N\rfloor$
+        steps (so a one-step chain loses nothing and a two-step chain loses one); it splits steps
+        only on a token exactly equal to the blank-line token; and its compressed token count
+        includes every \texttt{[SKIP]} marker. Which of these dominates has not been isolated.
+        Effect: at the same nominal $\kappa$ our chains are compressed far more aggressively, so
+        our test is stricter than the paper's.
+  \item \textit{The controls in the paper are qualitative.} The paper's evidence that high-entropy
+        and random pruning hurt is a single curve (its Figure 1) on 50 DeepScaleR problems, with
+        no numbers given; Table 1 reports only low-entropy pruning. We measure all three on the
+        benchmarks themselves, with paired tests. Effect: our finding that the controls do as well
+        (mode A) or better (mode B) contradicts the paper's description but not any number it
+        publishes for GSM8K or MATH-500.
+  \item \textit{Token counts.} Our chain lengths count all generated tokens, including the
+        answer written after \texttt{</think>}; the paper counts thinking tokens only (and
+        lists the GSM8K full-chain value as 298.33 in one table and 296.09 in another). Effect:
+        our lengths are not directly comparable to the paper's; the token reductions in
+        Table~\ref{tab:paper} are computed on the reasoning steps in both cases.
+\end{enumerate}
+
+\noindent\textbf{The \texttt{gpt-oss} model card \cite{gptoss}.}
+\begin{enumerate}[label=M\arabic*.,leftmargin=2.2em]
+  \item \textit{One benchmark, 100 problems, one seed.} The card's scaling curves are averages
+        over several benchmarks with many samples. Ours is MATH-500 only, at $n=100$ and a single
+        seed, so the medium-over-high inversion is within the range a different sample could
+        produce. Effect: the length claim is safe at this sample size; the accuracy claim is not,
+        and is reported as unreplicated.
+  \item \textit{Tools disabled.} The card's figures allow the model browsing and a Python
+        interpreter, where longer reasoning partly buys tool calls. Ours is pure generation.
+        Effect: removes a mechanism by which high effort is supposed to pay off, and plausibly
+        explains part of the missing gain.
+  \item \textit{A 32{,}768-token cap.} Five per cent of high-effort chains reach it and are
+        kept, not discarded. Effect: penalises high effort specifically, since it is the only
+        setting that truncates materially; it accounts for part, though not all, of the
+        four-point gap.
+  \item \textit{Our own scorer, not the card's harness.} Effect: small, and identical across the
+        three effort levels, so it cannot by itself produce the inversion.
+  \item \textit{Step segmentation is ours.} The card reports no step counts; ``steps'' here are
+        blank-line-separated segments of the reasoning, the definition used throughout this
+        report. Effect: the absolute counts depend on that choice, the trend across effort
+        levels does not.
+\end{enumerate}
+
+\subsection{Limitations}
+
+The GoT replication covers one task size (64 elements) at one model scale; set intersection and
+the other sizes were planned but not completed. The entropy results use one model
+(DeepSeek-R1-Distill-Qwen-7B), one sample per problem at temperature 0.6, an approximate entropy,
+and hard MATH-500 problems only; the strongest result (mode B) comes from an ablation outside the
+paper's protocol. The answer-in-think flag is a pattern match and may miss paraphrased statements
+of the answer. The reasoning-effort sweep is a single seed at $n=100$ with tools
+disabled, so its accuracy ordering is provisional; only its length and step-count
+trends are relied on. Finally, the coarsening operator itself, the project's intended contribution, has
+not yet been implemented; this semester established the baseline it must beat and ruled out one
+candidate criterion.
+
+% ------------------------------------------------------------------ 4
+\section{Conclusions}
+
+\begin{itemize}
+  \item All structural claims of Graph of Thoughts reproduce exactly on an open 7B model (volume
+        20 at latency 9; the only scheme that aggregates). The quality claim does not: with a
+        corrected baseline, ToT has 11.1\% lower error at 3.6$\times$ fewer tokens. GoT spends about
+        65\% of its 7{,}910 tokens per instance on aggregation, which is where compression should
+        aim first.
+  \item Auditing our entropy pipeline revealed an answer leak caused by the reasoning model's chat
+        template; all earlier entropy results were withdrawn, and the pipeline now follows the
+        official implementation with a tested scorer and per-instance logging.
+  \item Under the paper's own protocol, low-entropy pruning of 50--80\% of the reasoning preserves
+        accuracy on hard MATH-500 problems, but high-entropy and random pruning do equally well,
+        because the model re-derives the answer after the pruned chain.
+  \item When the answer must come from the pruned chain, low-entropy pruning is never better than
+        the controls and is significantly worse than high-entropy pruning at 80\% pruning on
+        leak-free chains (22 vs 39 of 101, $p=0.0009$). Low-entropy steps carry results.
+  \item Step entropy is therefore not adopted as the vertex criterion for graph coarsening. The
+        operator will instead be built on structural contraction, which needs no criterion, and
+        on measured per-vertex contribution.
+\end{itemize}
+
+% ------------------------------------------------------------------ 5
+\section{Future scope}
+
+We intend to continue this project in the next semester. The plan responds to what was measured:
+(a) aggregation dominates GoT's cost; (b) uniform pruning is structure-blind; (c) a cheap
+uncertainty signal selects the wrong steps; and (d) the coarsening operator does not yet exist.
+
+\subsection{Problem statement}
+
+\textbf{Proposed title:} Causality-preserving coarsening of reasoning graphs with measured vertex
+contribution.
+
+\textbf{Question.} Can the number of thoughts in a Graph of Thoughts run be reduced, while every
+surviving thought keeps a directed path to the final answer (C1, reachability) and no merged
+thought contains information its parents could not supply (C2, no spurious causality), so that
+the graph reaches the cost-quality point currently held by Tree of Thoughts (error 7.45 at
+2{,}185 tokens, against 8.28 at 7{,}910 for GoT)? This is posed as three testable hypotheses.
+\begin{enumerate}[label=H\arabic*,leftmargin=2em]
+  \item \textbf{Structure-aware removal beats uniform pruning.} Removing candidate vertices that
+        are never selected, and contracting merge levels, gives a lower error than lowering $k$ or
+        the chunk count at the same token budget.
+  \item \textbf{Measured contribution predicts removability where entropy does not.} The change
+        in final error when a vertex is ablated, estimated on a small calibration set, ranks
+        vertices better than step entropy, which this report found to rank them in reverse.
+  \item \textbf{Vertex compression and coarsening compose.} Encoding a sorted list compactly
+        (run-length pairs need 3.8$\times$ fewer tokens than the literal list, measured with the
+        model's own tokenizer) multiplies with the saving from fewer vertices, without loss.
+\end{enumerate}
+
+\subsection{Work plan and evaluation}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{2.7cm}LL}
+\toprule
+Work package & Tasks & Success criterion\\
+\midrule
+WP1: replication (weeks 1--3) & Second sample of the entropy experiment; DeepSeek-R1-Distill-Qwen-14B (weights being downloaded); GoT at 32 and 128 elements and on set intersection; the reasoning-effort sweep at three further seeds & The mode-B ordering holds on a second sample and a second model, or the discrepancy is explained; the medium-over-high inversion either holds across seeds or is attributed to sampling\\
+WP2: instrumentation (weeks 4--6) & Per-vertex token cost and ablation-based contribution for every GoT vertex; real-model measurement of uniform pruning & Contribution estimates stable across two calibration sets\\
+WP3: operator (weeks 7--10) & Coarsening operator with C1 and C2 as checked invariants; compact vertex encoding & Reaches ToT's error at no more than ToT's tokens on 64-element sorting\\
+WP4: generalisation (weeks 11--12) & Set intersection (aggregation is a union, not a merge); one larger model & Gain retained on the second task\\
+Report (weeks 13--14) & Final report and code release & --\\
+\bottomrule
+\end{tabularx}
+\caption{Proposed work plan for the next semester.}
+\end{table}
+
+\textbf{Risks.} Ablation-based contribution may itself be too expensive at scale; if so, it will
+be learned from a small labelled set of runs. If GoT's disadvantage at 7B is a scale effect that
+disappears on larger models, the project will still deliver a validated replication framework, a
+measured cost model, and a structure-aware compression operator evaluated on two tasks.
+
+\section*{Acknowledgements}
+
+We would like to thank Prof. Sandeep Kumar for his supervision and Subhanu Halder for his guidance
+and for access to the GPU server used in this project.
+
+% ------------------------------------------------------------------ refs
+\begin{thebibliography}{99}
+\setlength{\itemsep}{1pt}\small
+\bibitem{cot} J. Wei, X. Wang, D. Schuurmans et al., ``Chain-of-thought prompting elicits reasoning in large language models,'' Adv. Neural Inf. Process. Syst. (NeurIPS) (2022), arXiv:2201.11903.
+\bibitem{sc} X. Wang, J. Wei, D. Schuurmans et al., ``Self-consistency improves chain of thought reasoning in language models,'' Proc. Int. Conf. Learn. Represent. (ICLR) (2023), arXiv:2203.11171.
+\bibitem{tot} S. Yao, D. Yu, J. Zhao et al., ``Tree of Thoughts: Deliberate problem solving with large language models,'' Adv. Neural Inf. Process. Syst. (NeurIPS) (2023), arXiv:2305.10601.
+\bibitem{got} M. Besta, N. Blach, A. Kubicek et al., ``Graph of Thoughts: Solving elaborate problems with large language models,'' Proc. AAAI Conf. Artif. Intell. 38 (2024), arXiv:2308.09687.
+\bibitem{cod} S. Xu, W. Xie, L. Zhao and P. He, ``Chain of Draft: Thinking faster by writing less,'' arXiv:2502.18600 (2025).
+\bibitem{tokenskip} H. Xia, Y. Li, C. T. Leong et al., ``TokenSkip: Controllable chain-of-thought compression in LLMs,'' arXiv:2502.12067 (2025).
+\bibitem{coconut} S. Hao, S. Sukhbaatar, D. Su et al., ``Training large language models to reason in a continuous latent space,'' arXiv:2412.06769 (2024).
+\bibitem{loukas} A. Loukas, ``Graph reduction with spectral and cut guarantees,'' J. Mach. Learn. Res. 20, no. 116, 1 (2019).
+\bibitem{entropy} Z. Li, J. Zhong, Z. Zheng, X. Wen, Z. Xu, Y. Cheng, F. Zhang and Q. Xu, ``Making slow thinking faster: Compressing LLM chain-of-thought via step entropy,'' Proc. Int. Conf. Learn. Represent. (ICLR) (2026), arXiv:2508.03346.
+\bibitem{vllm} W. Kwon, Z. Li, S. Zhuang et al., ``Efficient memory management for large language model serving with PagedAttention,'' Proc. ACM Symp. Oper. Syst. Princ. (SOSP) (2023), arXiv:2309.06180.
+\bibitem{r1} DeepSeek-AI, ``DeepSeek-R1: Incentivizing reasoning capability in LLMs via reinforcement learning,'' arXiv:2501.12948 (2025).
+\bibitem{gsm8k} K. Cobbe, V. Kosaraju, M. Bavarian et al., ``Training verifiers to solve math word problems,'' arXiv:2110.14168 (2021).
+\bibitem{math} D. Hendrycks, C. Burns, S. Kadavath et al., ``Measuring mathematical problem solving with the MATH dataset,'' Adv. Neural Inf. Process. Syst. (NeurIPS) Datasets and Benchmarks (2021), arXiv:2103.03874.
+\bibitem{prm} H. Lightman, V. Kosaraju, Y. Burda et al., ``Let's verify step by step,'' Proc. Int. Conf. Learn. Represent. (ICLR) (2024), arXiv:2305.20050.
+\bibitem{official} Z. Li et al., official implementation of \cite{entropy}, \texttt{github.com/staymylove/COT\_Compresstion\_via\_Step\_entropy}, commit 48cbfcf (2025).
+\bibitem{gptoss} OpenAI, ``gpt-oss-120b \& gpt-oss-20b model card,'' arXiv:2508.10925 (2025).
+\bibitem{thinkdeep} W.-L. Chen, L. Peng, T. Tan, C. Zhao, B. J. Chen, Z. Lin, A. Go and Y. Meng, ``Think deep, not just long: Measuring LLM reasoning effort via deep-thinking tokens,'' Proc. Int. Conf. Mach. Learn. (ICML) (2026), arXiv:2602.13517.
+\bibitem{nothink} W. Ma, J. He, C. Snell et al., ``Reasoning models can be effective without thinking,'' arXiv:2504.09858 (2025).
+\bibitem{claude} Anthropic, ``Claude,'' large language model assistant, \texttt{claude.ai} (2026); used for assistance with implementing, auditing and running the experiment code, with the statistical analysis, and with drafting this report.
+\end{thebibliography}
+
+\end{document}

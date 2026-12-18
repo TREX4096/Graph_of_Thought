@@ -46,7 +46,7 @@ BACKEND="${BACKEND:-vllm}"
 LIMIT="${LIMIT:-100}"
 GPU="${CUDA_VISIBLE_DEVICES:-0}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.60}"
-ENV_NAME="${ENV_NAME:-GOTComp-cu121}"
+ENV_NAME="${ENV_NAME:-/DATA/subhanu/environments/GOTComp-cu121}"
 SCHEMES="${SCHEMES:-io cot cot_sc tot got}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 OUT="${OUT:-results/matrix_${STAMP}}"
@@ -133,6 +133,9 @@ BANNER
 export CUDA_VISIBLE_DEVICES=${GPU}
 export HF_HOME="\${HF_HOME:-${PROJECT_ROOT}/.hf_cache}"
 mkdir -p "\$HF_HOME"
+# Take the network off the critical path: the weights are already in
+# \$HF_HOME, and a dropped proxy must not kill an 8-hour matrix.
+export HF_HUB_OFFLINE="\${HF_HUB_OFFLINE:-1}" TRANSFORMERS_OFFLINE="\${TRANSFORMERS_OFFLINE:-1}"
 
 COMMON="--backend ${BACKEND} --model-id ${MODEL_ID} \\
         --gpu-memory-utilization ${GPU_MEM_UTIL} --limit ${LIMIT} \\
